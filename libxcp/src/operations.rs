@@ -15,7 +15,7 @@
  */
 
 use std::collections::{HashMap, HashSet};
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read};
 use std::os::unix::fs::{chown, lchown, symlink, MetadataExt, PermissionsExt};
 use std::{cmp, thread};
 use std::fs::{self, canonicalize, create_dir_all, read_link, File, Metadata};
@@ -388,6 +388,81 @@ pub fn copy_special_file(from: &Path, to: &Path, config: &Config) -> Result<()> 
     Ok(())
 }
 
+fn compute_blake3(path: &Path) -> Result<[u8; 32]> {
+    let mut file = File::open(path)?;
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = vec![0u8; 1 << 20]; // 1 MiB
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(*hasher.finalize().as_bytes())
+}
+
+/// Compare a batch of `(src, dst, src_meta, dst_meta)` file pairs by BLAKE3
+/// hash in parallel, queuing `Operation::Copy` for pairs whose content differs
+/// and synchronising metadata in-place when content matches.
+fn parallel_checksum(
+    candidates: Vec<(PathBuf, PathBuf, Metadata, Metadata)>,
+    config: &Arc<Config>,
+    work_tx: &cbc::Sender<Operation>,
+    stats: &Arc<dyn StatusUpdater>,
+) -> Result<()> {
+    let nworkers = config.num_checksum_workers();
+    let (tx, rx) = cbc::unbounded::<(PathBuf, PathBuf, Metadata, Metadata)>();
+
+    let handles: Vec<_> = (0..nworkers)
+        .map(|_| {
+            let wrx = rx.clone();
+            let wtx = work_tx.clone();
+            let wstats = stats.clone();
+            let wconfig = config.clone();
+            thread::spawn(move || -> Result<()> {
+                for (src, dst, src_meta, dst_meta) in wrx {
+                    let src_hash = compute_blake3(&src)?;
+                    let dst_hash = compute_blake3(&dst)?;
+                    if src_hash != dst_hash {
+                        debug!("Sync: checksum differs, queuing copy {:?}", src);
+                        if wconfig.dry_run {
+                            wstats.send(StatusUpdate::Notice(format!(
+                                "would copy (checksum differs): {} -> {}",
+                                src.display(),
+                                dst.display()
+                            )))?;
+                        } else {
+                            wstats.send(StatusUpdate::Size(src_meta.len()))?;
+                            wtx.send(Operation::Copy(src, dst))?;
+                        }
+                    } else {
+                        debug!("Sync: skip unchanged (checksum match) {:?}", src);
+                        sync_entry_metadata(
+                            &src, &dst, &src_meta, &dst_meta, false, &wconfig, &wstats,
+                        )?;
+                    }
+                }
+                Ok(())
+            })
+        })
+        .collect();
+
+    for item in candidates {
+        tx.send(item)
+            .map_err(|_| XcpError::CopyError("Checksum worker disconnected".to_string()))?;
+    }
+    drop(tx);
+
+    for handle in handles {
+        handle
+            .join()
+            .map_err(|_| XcpError::CopyError("Error in parallel checksum".to_string()))??;
+    }
+
+    Ok(())
+}
+
 /// Return true when a source file's content must be re-copied over an existing
 /// destination file. Compares size and (unless `--no-timestamps` is set) mtime
 /// at nanosecond precision. Metadata-only differences (permissions, atime,
@@ -522,6 +597,8 @@ pub fn sync_walker(
     let mut source_relpaths: HashSet<PathBuf> = HashSet::new();
     // Maps (dev, ino) of hard-linked source files to (first_dest_path, was_copied).
     let mut hardlink_map: HashMap<(u64, u64), (PathBuf, bool)> = HashMap::new();
+    // Files whose metadata matches but content must be verified with BLAKE3.
+    let mut checksum_candidates: Vec<(PathBuf, PathBuf, Metadata, Metadata)> = Vec::new();
     let gitignore = parse_ignore(source, config)?;
 
     for entry in WalkDir::new(source)
@@ -651,6 +728,19 @@ pub fn sync_walker(
                                     (false, copy, Some(dst_meta))
                                 }
                             };
+                        // When checksum is enabled and metadata matches, verify content inline.
+                        let should_copy = should_copy
+                            || (config.checksum && {
+                                match compute_blake3(&from).and_then(|sh| {
+                                    compute_blake3(&target).map(|dh| sh != dh)
+                                }) {
+                                    Ok(differs) => differs,
+                                    Err(e) => {
+                                        warn!("Checksum error for {from:?}: {e}");
+                                        false
+                                    }
+                                }
+                            });
                         if should_copy {
                             if config.dry_run {
                                 stats.send(StatusUpdate::Notice(format!(
@@ -718,9 +808,15 @@ pub fn sync_walker(
                             work_tx.send(Operation::Copy(from, target))?;
                         }
                     } else if let Some(dst_meta) = existing_meta {
-                        sync_entry_metadata(
-                            &from, &target, &meta, &dst_meta, false, config, &stats,
-                        )?;
+                        if config.checksum {
+                            // Defer content comparison to the parallel checksum phase.
+                            debug!("Sync: defer checksum check {from:?}");
+                            checksum_candidates.push((from, target, meta, dst_meta));
+                        } else {
+                            sync_entry_metadata(
+                                &from, &target, &meta, &dst_meta, false, config, &stats,
+                            )?;
+                        }
                     }
                 }
             }
@@ -805,6 +901,10 @@ pub fn sync_walker(
         }
     }
 
+    if !checksum_candidates.is_empty() {
+        debug!("Sync: running parallel checksum on {} candidates", checksum_candidates.len());
+        parallel_checksum(checksum_candidates, config, &work_tx, &stats)?;
+    }
     debug!("Sync walk-worker finished: {:?}", thread::current().id());
     Ok(source_relpaths)
 }

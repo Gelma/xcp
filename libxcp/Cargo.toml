@@ -20,6 +20,7 @@ use_linux = ["libfs/use_linux"]
 
 [dependencies]
 anyhow = "1.0.104"
+blake3 = "1"
 blocking-threadpool = "1.0.3"
 cfg-if = "1.0.5"
 crossbeam-channel = "0.5.17"
