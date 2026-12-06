@@ -1816,12 +1816,12 @@ fn sync_overwrites_readonly_file() {
     create_dir_all(&dst).unwrap();
 
     create_file(&src.join("ro.txt"), "new content").unwrap();
-    set_permissions(&src.join("ro.txt"), Permissions::from_mode(0o444)).unwrap();
+    set_permissions(src.join("ro.txt"), Permissions::from_mode(0o444)).unwrap();
 
     // Place a read-only file in dst with different (shorter) content so
     // sync detects a size mismatch and tries to overwrite it.
     create_file(&dst.join("ro.txt"), "old").unwrap();
-    set_permissions(&dst.join("ro.txt"), Permissions::from_mode(0o444)).unwrap();
+    set_permissions(dst.join("ro.txt"), Permissions::from_mode(0o444)).unwrap();
 
     let out = run(&["--sync", src.to_str().unwrap(), dst.to_str().unwrap()]).unwrap();
 
@@ -2205,4 +2205,427 @@ fn sync_dry_run_requires_sync() {
     assert!(!out.status.success());
     let stderr = String::from_utf8(out.stderr).unwrap();
     assert!(stderr.contains("--dry-run requires --sync"));
+}
+
+#[test]
+#[cfg_attr(feature = "test_no_perms", ignore = "No FS support")]
+fn sync_updates_file_perms_without_recopy() {
+    let dir = tempdir_rel().unwrap();
+    let src = dir.path().join("src");
+    let dst = dir.path().join("dst");
+    create_dir_all(&src).unwrap();
+    create_file(&src.join("f.txt"), "v1").unwrap();
+    set_permissions(src.join("f.txt"), Permissions::from_mode(0o644)).unwrap();
+
+    let out = run(&["--sync", src.to_str().unwrap(), dst.to_str().unwrap()]).unwrap();
+    assert!(out.status.success());
+
+    // Replace dst payload with same-size sentinel while preserving mtime, then
+    // change only src permissions. Sync must update dst mode without re-copying.
+    let dst_file = dst.join("f.txt");
+    let saved_mtime = dst_file.metadata().unwrap().modified().unwrap();
+    write(&dst_file, "v2").unwrap();
+    File::open(&dst_file)
+        .unwrap()
+        .set_times(FileTimes::new().set_modified(saved_mtime))
+        .unwrap();
+    set_permissions(src.join("f.txt"), Permissions::from_mode(0o750)).unwrap();
+
+    let out = run(&["--sync", src.to_str().unwrap(), dst.to_str().unwrap()]).unwrap();
+    assert!(out.status.success());
+    assert_eq!(dst_file.metadata().unwrap().permissions().mode() & 0o777, 0o750);
+    assert!(file_contains(&dst_file, "v2").unwrap());
+}
+
+#[test]
+fn sync_updates_file_atime_without_recopy() {
+    let dir = tempdir_rel().unwrap();
+    let src = dir.path().join("src");
+    let dst = dir.path().join("dst");
+    create_dir_all(&src).unwrap();
+    create_file(&src.join("f.txt"), "v1").unwrap();
+
+    let out = run(&["--sync", src.to_str().unwrap(), dst.to_str().unwrap()]).unwrap();
+    assert!(out.status.success());
+
+    let dst_file = dst.join("f.txt");
+    let src_meta = src.join("f.txt").metadata().unwrap();
+    let saved_mtime = src_meta.modified().unwrap();
+    let past_atime = std::time::SystemTime::now()
+        .checked_sub(std::time::Duration::from_secs(60 * 60 * 24 * 365))
+        .unwrap();
+
+    // Mutate dst content keeping size + mtime equal to src.
+    write(&dst_file, "v2").unwrap();
+    File::open(&dst_file)
+        .unwrap()
+        .set_times(FileTimes::new().set_modified(saved_mtime))
+        .unwrap();
+
+    // Update only src atime (mtime remains identical).
+    File::open(src.join("f.txt"))
+        .unwrap()
+        .set_times(FileTimes::new().set_accessed(past_atime).set_modified(saved_mtime))
+        .unwrap();
+
+    let out = run(&["--sync", src.to_str().unwrap(), dst.to_str().unwrap()]).unwrap();
+    assert!(out.status.success());
+
+    let src_atime = src.join("f.txt").metadata().unwrap().accessed().unwrap();
+    let dst_atime = dst_file.metadata().unwrap().accessed().unwrap();
+    assert!(timestamps_same(&src_atime, &dst_atime));
+    assert!(file_contains(&dst_file, "v2").unwrap());
+}
+
+#[test]
+#[cfg_attr(feature = "test_no_xattr", ignore = "No FS support")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+fn sync_flag_change_xattrs_no_recopy() {
+    let dir = tempdir_rel().unwrap();
+    let src = dir.path().join("src");
+    let dst = dir.path().join("dst");
+    create_dir_all(&src).unwrap();
+    create_file(&src.join("f.txt"), "v1").unwrap();
+
+    let out = run(&["--sync", src.to_str().unwrap(), dst.to_str().unwrap()]).unwrap();
+    assert!(out.status.success());
+
+    let dst_file = dst.join("f.txt");
+    let saved_mtime = dst_file.metadata().unwrap().modified().unwrap();
+    write(&dst_file, "v2").unwrap();
+    File::open(&dst_file)
+        .unwrap()
+        .set_times(FileTimes::new().set_modified(saved_mtime))
+        .unwrap();
+
+    xattr::set(src.join("f.txt"), "user.flag_test", b"val").unwrap();
+    File::open(src.join("f.txt"))
+        .unwrap()
+        .set_times(FileTimes::new().set_modified(saved_mtime))
+        .unwrap();
+
+    let out = run(&[
+        "--sync", "--xattrs",
+        src.to_str().unwrap(),
+        dst.to_str().unwrap(),
+    ]).unwrap();
+    assert!(out.status.success());
+    assert_eq!(
+        xattr::get(&dst_file, "user.flag_test").unwrap().unwrap(),
+        b"val"
+    );
+    assert!(file_contains(&dst_file, "v2").unwrap());
+}
+
+#[test]
+#[cfg_attr(feature = "test_no_perms", ignore = "No FS support")]
+fn sync_readonly_dir_create_and_update() {
+    let dir = tempdir_rel().unwrap();
+    let src = dir.path().join("src");
+    let dst = dir.path().join("dst");
+    let ro = src.join("ro_dir");
+    create_dir_all(ro.join("sub")).unwrap();
+    create_file(&ro.join("sub/f.txt"), "v1").unwrap();
+    create_file(&ro.join("stale.txt"), "stale").unwrap();
+    set_permissions(&ro, Permissions::from_mode(0o555)).unwrap();
+
+    let out = run(&["--sync", src.to_str().unwrap(), dst.to_str().unwrap()]).unwrap();
+    assert!(out.status.success());
+    assert_eq!(dst.join("ro_dir").metadata().unwrap().permissions().mode() & 0o777, 0o555);
+    assert!(file_contains(&dst.join("ro_dir/sub/f.txt"), "v1").unwrap());
+
+    // Modify source inside ro_dir, then lock it back down to 0555.
+    set_permissions(&ro, Permissions::from_mode(0o755)).unwrap();
+    write(ro.join("sub/f.txt"), "v2_longer").unwrap();
+    create_file(&ro.join("new.txt"), "new").unwrap();
+    remove_file(ro.join("stale.txt")).unwrap();
+    set_permissions(&ro, Permissions::from_mode(0o555)).unwrap();
+
+    let out = run(&["--sync", src.to_str().unwrap(), dst.to_str().unwrap()]).unwrap();
+    assert!(out.status.success());
+    assert!(file_contains(&dst.join("ro_dir/sub/f.txt"), "v2_longer").unwrap());
+    assert!(file_contains(&dst.join("ro_dir/new.txt"), "new").unwrap());
+    assert!(!dst.join("ro_dir/stale.txt").exists());
+    assert_eq!(dst.join("ro_dir").metadata().unwrap().permissions().mode() & 0o777, 0o555);
+
+    set_permissions(&ro, Permissions::from_mode(0o755)).unwrap();
+    set_permissions(dst.join("ro_dir"), Permissions::from_mode(0o755)).unwrap();
+}
+
+#[test]
+#[cfg_attr(feature = "test_no_perms", ignore = "No FS support")]
+fn sync_unreadable_dest_dir_perms_and_timestamps() {
+    let dir = tempdir_rel().unwrap();
+    let src = dir.path().join("src");
+    let dst = dir.path().join("dst");
+    create_dir_all(src.join("sub")).unwrap();
+    create_dir_all(src.join("no_write")).unwrap();
+    set_time_past(&src.join("sub")).unwrap();
+    set_time_past(&src.join("no_write")).unwrap();
+    set_permissions(src.join("sub"), Permissions::from_mode(0o755)).unwrap();
+    set_permissions(src.join("no_write"), Permissions::from_mode(0o511)).unwrap();
+
+    create_dir_all(dst.join("sub")).unwrap();
+    create_dir_all(dst.join("no_write")).unwrap();
+    set_permissions(dst.join("sub"), Permissions::from_mode(0o000)).unwrap();
+    set_permissions(dst.join("no_write"), Permissions::from_mode(0o111)).unwrap();
+
+    let out = run(&["--sync", src.to_str().unwrap(), dst.to_str().unwrap()]).unwrap();
+    assert!(out.status.success());
+
+    assert_eq!(dst.join("sub").metadata().unwrap().permissions().mode() & 0o777, 0o755);
+    assert!(timestamps_same(
+        &src.join("sub").metadata().unwrap().modified().unwrap(),
+        &dst.join("sub").metadata().unwrap().modified().unwrap(),
+    ));
+    assert_eq!(dst.join("no_write").metadata().unwrap().permissions().mode() & 0o777, 0o511);
+    assert!(timestamps_same(
+        &src.join("no_write").metadata().unwrap().modified().unwrap(),
+        &dst.join("no_write").metadata().unwrap().modified().unwrap(),
+    ));
+
+    set_permissions(src.join("no_write"), Permissions::from_mode(0o755)).unwrap();
+    set_permissions(dst.join("no_write"), Permissions::from_mode(0o755)).unwrap();
+}
+
+#[test]
+#[cfg_attr(feature = "test_no_perms", ignore = "No FS support")]
+fn sync_preserves_sgid_with_ownership() {
+    let dir = tempdir_rel().unwrap();
+    let src = dir.path().join("src");
+    let dst = dir.path().join("dst");
+    create_dir_all(&src).unwrap();
+    create_file(&src.join("sgid.bin"), "binary").unwrap();
+    set_permissions(src.join("sgid.bin"), Permissions::from_mode(0o2755)).unwrap();
+
+    // Skip if filesystem/mount strips SGID on source itself.
+    if src.join("sgid.bin").metadata().unwrap().permissions().mode() & 0o2000 == 0 {
+        return;
+    }
+
+    let out = run(&[
+        "--sync", "--ownership",
+        src.to_str().unwrap(),
+        dst.to_str().unwrap(),
+    ]).unwrap();
+    assert!(out.status.success());
+    let mode = dst.join("sgid.bin").metadata().unwrap().permissions().mode() & 0o7777;
+    assert_eq!(mode, 0o2755, "SGID bit must be preserved when --ownership is set");
+}
+
+#[test]
+fn sync_dry_run_never_creates_dest_or_deletes_conflicts() {
+    let dir = tempdir_rel().unwrap();
+    let src = dir.path().join("src");
+    let dst_missing = dir.path().join("dst_missing");
+    create_dir_all(&src).unwrap();
+    create_file(&src.join("dir_conflict"), "file_in_src").unwrap();
+    create_file(&src.join("link_conflict"), "file_in_src").unwrap();
+
+    let out = run(&[
+        "--sync", "--dry-run",
+        src.to_str().unwrap(),
+        dst_missing.to_str().unwrap(),
+    ]).unwrap();
+    assert!(out.status.success());
+    assert!(!dst_missing.exists(), "--dry-run must not create missing dest");
+
+    let dst = dir.path().join("dst");
+    create_dir_all(dst.join("dir_conflict")).unwrap();
+    create_file(&dst.join("dir_conflict/keep.txt"), "keep").unwrap();
+    symlink("target", dst.join("link_conflict")).unwrap();
+
+    let out = run(&[
+        "--sync", "--dry-run",
+        src.to_str().unwrap(),
+        dst.to_str().unwrap(),
+    ]).unwrap();
+    assert!(out.status.success());
+    assert!(dst.join("dir_conflict/keep.txt").exists(), "--dry-run must not delete dir conflict");
+    assert!(dst.join("link_conflict").symlink_metadata().unwrap().file_type().is_symlink());
+}
+
+#[test]
+fn sync_file_replaces_fifo_in_dest() {
+    let dir = tempdir_rel().unwrap();
+    let src = dir.path().join("src");
+    let dst = dir.path().join("dst");
+    create_dir_all(&src).unwrap();
+    create_dir_all(&dst).unwrap();
+    create_file(&src.join("item"), "regular").unwrap();
+
+    let status = std::process::Command::new("mkfifo")
+        .arg(dst.join("item"))
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    let out = run(&["--sync", src.to_str().unwrap(), dst.to_str().unwrap()]).unwrap();
+    assert!(out.status.success());
+    assert!(dst.join("item").symlink_metadata().unwrap().file_type().is_file());
+    assert!(file_contains(&dst.join("item"), "regular").unwrap());
+}
+
+#[test]
+#[cfg_attr(feature = "test_no_perms", ignore = "No FS support")]
+fn sync_deletes_readonly_stale_dir() {
+    let dir = tempdir_rel().unwrap();
+    let src = dir.path().join("src");
+    let dst = dir.path().join("dst");
+    create_dir_all(&src).unwrap();
+    create_dir_all(dst.join("stale_ro")).unwrap();
+    create_file(&dst.join("stale_ro/file.txt"), "stale").unwrap();
+    set_permissions(dst.join("stale_ro"), Permissions::from_mode(0o555)).unwrap();
+
+    let out = run(&["--sync", src.to_str().unwrap(), dst.to_str().unwrap()]).unwrap();
+    assert!(out.status.success());
+    assert!(!dst.join("stale_ro").exists());
+}
+
+#[test]
+fn sync_overwriting_file_does_not_corrupt_unrelated_hardlink() {
+    let dir = tempdir_rel().unwrap();
+    let src = dir.path().join("src");
+    let dst = dir.path().join("dst");
+    create_dir_all(&src).unwrap();
+    create_dir_all(&dst).unwrap();
+
+    create_file(&dst.join("a.txt"), "shared").unwrap();
+    fs::hard_link(dst.join("a.txt"), dst.join("b.txt")).unwrap();
+
+    create_file(&src.join("a.txt"), "updated_a").unwrap();
+    create_file(&src.join("b.txt"), "shared").unwrap();
+    let b_mtime = dst.join("b.txt").metadata().unwrap().modified().unwrap();
+    File::open(src.join("b.txt"))
+        .unwrap()
+        .set_times(FileTimes::new().set_modified(b_mtime))
+        .unwrap();
+
+    let out = run(&["--sync", src.to_str().unwrap(), dst.to_str().unwrap()]).unwrap();
+    assert!(out.status.success());
+    assert!(file_contains(&dst.join("a.txt"), "updated_a").unwrap());
+    assert!(file_contains(&dst.join("b.txt"), "shared").unwrap());
+}
+
+#[test]
+#[cfg_attr(feature = "test_no_perms", ignore = "No FS support")]
+fn sync_special_preserves_permissions() {
+    let dir = tempdir_rel().unwrap();
+    let src = dir.path().join("src");
+    let dst = dir.path().join("dst");
+    create_dir_all(&src).unwrap();
+
+    let status = std::process::Command::new("mkfifo")
+        .arg(src.join("pipe"))
+        .status()
+        .unwrap();
+    assert!(status.success());
+    set_permissions(src.join("pipe"), Permissions::from_mode(0o666)).unwrap();
+
+    let out = run(&[
+        "--sync", "--special",
+        src.to_str().unwrap(),
+        dst.to_str().unwrap(),
+    ]).unwrap();
+    assert!(out.status.success());
+    let mode = dst.join("pipe").symlink_metadata().unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o666);
+}
+
+#[test]
+fn sync_full_incompatible_with_no_clobber() {
+    let dir = tempdir_rel().unwrap();
+    let src = dir.path().join("src");
+    let dst = dir.path().join("dst");
+    create_dir_all(&src).unwrap();
+    create_dir_all(&dst).unwrap();
+
+    let out = run(&[
+        "--sync-full", "--no-clobber",
+        src.to_str().unwrap(),
+        dst.to_str().unwrap(),
+    ]).unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.contains("--sync and --no-clobber"));
+}
+
+#[test]
+fn sync_rejects_dest_inside_source() {
+    let dir = tempdir_rel().unwrap();
+    let src = dir.path().join("src");
+    let dst = src.join("nested");
+    create_dir_all(&src).unwrap();
+
+    let out = run(&["--sync", src.to_str().unwrap(), dst.to_str().unwrap()]).unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.contains("into itself"));
+    assert!(!dst.exists());
+}
+
+#[test]
+#[cfg_attr(feature = "test_no_symlinks", ignore = "No FS support")]
+fn sync_rejects_symlink_source() {
+    let dir = tempdir_rel().unwrap();
+    let real_src = dir.path().join("real_src");
+    let link_src = dir.path().join("link_src");
+    let dst = dir.path().join("dst");
+    create_dir_all(&real_src).unwrap();
+    create_dir_all(&dst).unwrap();
+    create_file(&dst.join("keep.txt"), "keep").unwrap();
+    symlink(&real_src, &link_src).unwrap();
+
+    let out = run(&["--sync", link_src.to_str().unwrap(), dst.to_str().unwrap()]).unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.contains("source must be a directory"));
+    assert!(dst.join("keep.txt").exists());
+}
+
+#[test]
+#[cfg(feature = "parblock")]
+fn sync_works_with_parblock_driver() {
+    let dir = tempdir_rel().unwrap();
+    let src = dir.path().join("src");
+    let dst = dir.path().join("dst");
+    create_dir_all(src.join("sub")).unwrap();
+    create_file(&src.join("a.txt"), "aaa").unwrap();
+    create_file(&src.join("sub/b.txt"), "bbb").unwrap();
+    set_time_past(&src.join("sub")).unwrap();
+    create_dir_all(&dst).unwrap();
+    create_file(&dst.join("stale.txt"), "stale").unwrap();
+
+    let out = run(&[
+        "--driver", "parblock", "--sync",
+        src.to_str().unwrap(),
+        dst.to_str().unwrap(),
+    ]).unwrap();
+    assert!(out.status.success());
+    assert!(file_contains(&dst.join("a.txt"), "aaa").unwrap());
+    assert!(file_contains(&dst.join("sub/b.txt"), "bbb").unwrap());
+    assert!(!dst.join("stale.txt").exists());
+    assert!(timestamps_same(
+        &src.join("sub").metadata().unwrap().modified().unwrap(),
+        &dst.join("sub").metadata().unwrap().modified().unwrap(),
+    ));
+}
+
+#[test]
+#[cfg_attr(feature = "test_no_xattr", ignore = "No FS support")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+fn sync_xattrs_removes_stale_xattr_on_recopy() {
+    let dir = tempdir_rel().unwrap();
+    let src = dir.path().join("src");
+    let dst = dir.path().join("dst");
+    create_dir_all(&src).unwrap();
+    create_dir_all(&dst).unwrap();
+    create_file(&src.join("f.txt"), "updated_payload").unwrap();
+    create_file(&dst.join("f.txt"), "old").unwrap();
+    xattr::set(dst.join("f.txt"), "user.stale", b"old_val").unwrap();
+
+    let out = run(&["--sync", src.to_str().unwrap(), dst.to_str().unwrap()]).unwrap();
+    assert!(out.status.success());
+    assert!(file_contains(&dst.join("f.txt"), "updated_payload").unwrap());
+    assert_eq!(xattr::get(dst.join("f.txt"), "user.stale").unwrap(), None);
 }
