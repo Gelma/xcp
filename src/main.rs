@@ -17,7 +17,7 @@
 mod options;
 mod progress;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::{result, thread};
 use std::sync::Arc;
 
@@ -89,7 +89,7 @@ fn opts_check(opts: &Opts) -> Result<()> {
         return Err(XcpError::InvalidArguments("--force and --noclobber cannot be set at the same time.".to_string()).into());
     }
     let effective_sync = opts.sync || opts.sync_full;
-    if opts.sync && opts.no_clobber {
+    if effective_sync && opts.no_clobber {
         return Err(XcpError::InvalidArguments("--sync and --no-clobber cannot be set at the same time.".to_string()).into());
     }
     if opts.hardlinks && !effective_sync {
@@ -134,14 +134,27 @@ fn main() -> Result<()> {
         if sources.len() != 1 {
             return Err(XcpError::InvalidArguments("--sync requires exactly one source directory".to_string()).into());
         }
-        if !sources[0].is_dir() {
+        let src_meta = if opts.dereference {
+            sources[0].metadata()
+        } else {
+            sources[0].symlink_metadata()
+        }
+        .map_err(|_| XcpError::InvalidSource("Source does not exist, or perhaps you lack permission to access it."))?;
+        if !src_meta.file_type().is_dir() {
             return Err(XcpError::InvalidArguments("--sync source must be a directory".to_string()).into());
         }
-        if dest.exists() && !dest.is_dir() {
+        if let Ok(dst_meta) = dest.symlink_metadata()
+            && !dst_meta.file_type().is_dir()
+        {
             return Err(XcpError::InvalidArguments("--sync destination must be a directory or must not exist".to_string()).into());
         }
-        if sources[0] == dest {
+        let canon_src = sources[0].canonicalize().unwrap_or_else(|_| sources[0].clone());
+        let canon_dest = resolve_path(&dest).unwrap_or_else(|_| dest.clone());
+        if canon_src == canon_dest {
             return Err(XcpError::InvalidSource("Source is same as destination").into());
+        }
+        if canon_dest.starts_with(&canon_src) {
+            return Err(XcpError::InvalidSource("Cannot copy a directory into itself").into());
         }
     } else {
         for source in &sources {
@@ -215,4 +228,32 @@ fn main() -> Result<()> {
     pb.end();
 
     Ok(())
+}
+
+/// Resolve a possibly non-existent path by canonicalizing its deepest existing
+/// ancestor and appending the remaining path components.
+fn resolve_path(path: &Path) -> std::io::Result<PathBuf> {
+    let abs = std::path::absolute(path)?;
+    let mut suffix = Vec::new();
+    let mut cur = abs.as_path();
+    while !cur.exists() {
+        if let Some(name) = cur.file_name() {
+            suffix.push(name.to_os_string());
+        } else {
+            break;
+        }
+        match cur.parent() {
+            Some(p) => cur = p,
+            None => break,
+        }
+    }
+    let mut base = if cur.exists() {
+        cur.canonicalize()?
+    } else {
+        cur.to_path_buf()
+    };
+    for part in suffix.into_iter().rev() {
+        base.push(part);
+    }
+    Ok(base)
 }

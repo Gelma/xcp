@@ -80,7 +80,7 @@ impl VisualBar {
 }
 
 pub fn create_bar(opts: &Opts, size: u64) -> Result<Box<dyn ProgressBar>> {
-    if opts.no_progress {
+    if opts.no_progress || opts.dry_run {
         Ok(Box::new(NoopBar {}))
     } else {
         Ok(Box::new(VisualBar::new(size)?))
