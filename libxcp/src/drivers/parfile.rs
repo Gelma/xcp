@@ -19,8 +19,7 @@
 
 use crossbeam_channel as cbc;
 use log::{debug, error, info};
-use libfs::copy_node;
-use std::fs::remove_file;
+use std::collections::HashSet;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -30,7 +29,10 @@ use crate::config::Config;
 use crate::drivers::CopyDriver;
 use crate::errors::{Result, XcpError};
 use crate::feedback::{StatusUpdate, StatusUpdater};
-use crate::operations::{CopyHandle, Operation, sync_dir_timestamps, sync_walker, tree_walker};
+use crate::operations::{
+    copy_special_file, delete_stale, sync_dir_metadata, sync_walker, tree_walker, CopyHandle,
+    Operation,
+};
 
 // ********************************************************************** //
 
@@ -65,13 +67,15 @@ impl CopyDriver for Driver {
             let sc = stats.clone();
             let d = dest.to_path_buf();
             let o = self.config.clone();
-            thread::spawn(move || {
+            thread::spawn(move || -> Result<Option<HashSet<PathBuf>>> {
                 if o.sync {
                     let source = sources.into_iter().next()
                         .ok_or(XcpError::InvalidSource("Sync mode requires exactly one source"))?;
-                    sync_walker(&source, &d, &o, work_tx, sc)
+                    let relpaths = sync_walker(&source, &d, &o, work_tx, sc)?;
+                    Ok(Some(relpaths))
                 } else {
-                    tree_walker(sources, &d, &o, work_tx, sc)
+                    tree_walker(sources, &d, &o, work_tx, sc)?;
+                    Ok(None)
                 }
             })
         };
@@ -90,19 +94,20 @@ impl CopyDriver for Driver {
             joins.push(copy_worker);
         }
 
-        walk_worker.join()
+        let sync_relpaths = walk_worker.join()
             .map_err(|_| XcpError::CopyError("Error walking copy tree".to_string()))??;
         for handle in joins {
             handle.join()
                 .map_err(|_| XcpError::CopyError("Error during copy operation".to_string()))??;
         }
 
-        // Apply directory timestamps after all workers have finished.
-        // Workers creating files inside directories update directory mtime, so
-        // this must run last to produce correct final timestamps.
-        if let Some(source) = sync_source {
+        // Delete stale destination entries and apply directory metadata after
+        // all copy workers have finished so deletions never race with backups/copies
+        // and worker file creation cannot disturb directory timestamps or permissions.
+        if let (Some(source), Some(relpaths)) = (sync_source, sync_relpaths) {
+            delete_stale(dest, &relpaths, &self.config, &stats)?;
             if !self.config.dry_run {
-                sync_dir_timestamps(&source, dest, &self.config)?;
+                sync_dir_metadata(&source, dest, &self.config)?;
             }
         }
 
@@ -138,18 +143,20 @@ fn copy_worker(work: cbc::Receiver<Operation>, config: &Arc<Config>, updates: Ar
 
             Operation::Link(from, to) => {
                 info!("Worker[{:?}]: Symlink {:?} -> {:?}", thread::current().id(), from, to);
-                let _r = symlink(&from, &to);
+                if let Err(e) = symlink(&from, &to) {
+                    updates.send(StatusUpdate::Error(XcpError::CopyError(e.to_string())))?;
+                    error!("Error symlinking: {from:?} -> {to:?}; aborting.");
+                    return Err(e.into());
+                }
             }
 
             Operation::Special(from, to) => {
                 info!("Worker[{:?}]: Special file {:?} -> {:?}", thread::current().id(), from, to);
-                if to.exists() {
-                    if config.no_clobber {
-                        return Err(XcpError::DestinationExists("Destination file exists and --no-clobber is set.", to).into());
-                    }
-                    remove_file(&to)?;
+                if let Err(e) = copy_special_file(&from, &to, config) {
+                    updates.send(StatusUpdate::Error(XcpError::CopyError(e.to_string())))?;
+                    error!("Error copying special file: {from:?} -> {to:?}; aborting.");
+                    return Err(e);
                 }
-                copy_node(&from, &to)?;
             }
 
         }

@@ -19,7 +19,7 @@
 //! but has a higher overhead.
 
 use std::cmp;
-use std::fs::remove_file;
+use std::collections::HashSet;
 use std::ops::Range;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
@@ -28,7 +28,6 @@ use std::thread;
 
 use cfg_if::cfg_if;
 use crossbeam_channel as cbc;
-use libfs::copy_node;
 use log::{error, info};
 use blocking_threadpool::{Builder, ThreadPool};
 
@@ -36,7 +35,10 @@ use crate::config::Config;
 use crate::drivers::CopyDriver;
 use crate::errors::{Result, XcpError};
 use crate::feedback::{StatusUpdate, StatusUpdater};
-use crate::operations::{CopyHandle, Operation, tree_walker};
+use crate::operations::{
+    copy_special_file, delete_stale, sync_dir_metadata, sync_walker, tree_walker, CopyHandle,
+    Operation,
+};
 use libfs::{copy_file_offset, map_extents, merge_extents, probably_sparse};
 
 // ********************************************************************** //
@@ -82,6 +84,12 @@ impl CopyDriver for Driver {
     fn copy(&self, sources: Vec<PathBuf>, dest: &Path, stats: Arc<dyn StatusUpdater>) -> Result<()> {
         let (file_tx, file_rx) = cbc::unbounded::<Operation>();
 
+        let sync_source: Option<PathBuf> = if self.config.sync {
+            sources.first().cloned()
+        } else {
+            None
+        };
+
         // Start (single) dispatch worker
         let dispatcher = {
             let q_config = self.config.clone();
@@ -96,13 +104,32 @@ impl CopyDriver for Driver {
             let sc = stats.clone();
             let d = dest.to_path_buf();
             let c = self.config.clone();
-            thread::spawn(move || tree_walker(sources, &d, &c, file_tx, sc))
+            thread::spawn(move || -> Result<Option<HashSet<PathBuf>>> {
+                if c.sync {
+                    let source = sources
+                        .into_iter()
+                        .next()
+                        .ok_or(XcpError::InvalidSource("Sync mode requires exactly one source"))?;
+                    let relpaths = sync_walker(&source, &d, &c, file_tx, sc)?;
+                    Ok(Some(relpaths))
+                } else {
+                    tree_walker(sources, &d, &c, file_tx, sc)?;
+                    Ok(None)
+                }
+            })
         };
 
-        walk_worker.join()
+        let sync_relpaths = walk_worker.join()
             .map_err(|_| XcpError::CopyError("Error walking copy tree".to_string()))??;
         dispatcher.join()
             .map_err(|_| XcpError::CopyError("Error dispatching copy operation".to_string()))??;
+
+        if let (Some(source), Some(relpaths)) = (sync_source, sync_relpaths) {
+            delete_stale(dest, &relpaths, &self.config, &stats)?;
+            if !self.config.dry_run {
+                sync_dir_metadata(&source, dest, &self.config)?;
+            }
+        }
 
         Ok(())
     }
@@ -225,13 +252,11 @@ fn dispatch_worker(file_q: cbc::Receiver<Operation>, stats: &Arc<dyn StatusUpdat
 
             Operation::Special(from, to) => {
                 info!("Dispatch[{:?}]: Special file {:?} -> {:?}", thread::current().id(), from, to);
-                if to.exists() {
-                    if config.no_clobber {
-                        return Err(XcpError::DestinationExists("Destination file exists and --no-clobber is set.", to).into());
-                    }
-                    remove_file(&to)?;
+                if let Err(e) = copy_special_file(&from, &to, &config) {
+                    stats.send(StatusUpdate::Error(XcpError::CopyError(e.to_string())))?;
+                    error!("Error copying special file: {from:?} -> {to:?}; aborting.");
+                    return Err(e);
                 }
-                copy_node(&from, &to)?;
             }
         }
     }
