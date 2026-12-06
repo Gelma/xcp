@@ -9,22 +9,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### <!-- 1 -->Bug Fixes
 
-- *(xcp)* `--sync` now correctly overwrites read-only destination files (e.g. `0444`); the owner write bit is temporarily added before the copy and the correct permissions are restored from the source afterwards.
-- *(xcp)* `--sync` now correctly handles type conflicts: if a path is a directory in the source but a file/symlink in the destination (or vice versa), the destination entry is replaced with the correct type.
+- *(xcp)* `--sync` now correctly overwrites read-only destination files (e.g. `0444`) and replaces entries cleanly (unlinking existing targets before `File::create`) without mutating unrelated hard links or leaving stale xattrs/ACLs.
+- *(xcp)* `--sync` now correctly handles type conflicts (including FIFOs/sockets vs regular files, directories, and symlinks) and removes read-only stale directories (`0555`).
+- *(xcp)* `--sync` metadata-only changes (permissions, atime, ownership, xattrs/ACLs, or flag changes like adding `--xattrs`/`--ownership`) are now applied in-place without re-copying file contents; `CopyHandle` now applies ownership before permissions so SUID/SGID bits are preserved.
+- *(xcp)* `--sync --dry-run` no longer creates the destination directory or deletes conflicting destination entries, and disables the visual progress bar.
+- *(xcp)* `--sync` now works with `--driver parblock` as well as `parfile`, and `--sync-full --no-clobber`, nested source/dest paths, and symlink sources (without `-L`) are properly rejected.
+- *(libfs)* `copy_node()` now uses `meta.rdev()` (instead of `meta.dev()`) and sets explicit permissions after `mknodat` so special files are not masked by `umask`. `copy_xattr()` warns and continues per attribute instead of aborting remaining xattrs/ACLs.
 
 ### <!-- 4 -->Performance
 
-- *(xcp)* `--sync` deletion of stale destination entries is now parallelised across `num_cpus` worker threads; independent subtree roots are distributed via a channel and each removed with `remove_dir_all`, eliminating the previous sequential leaf-by-leaf pass.
+- *(xcp)* `--sync` deletion of stale destination entries is now parallelised across `num_cpus` worker threads; independent subtree roots are distributed via a channel and each removed with `remove_dir_all_writable`, eliminating the previous sequential leaf-by-leaf pass and running safely after copy workers complete.
 
 ### <!-- 0 -->Added
 
-- *(xcp)* New `--dry-run` flag for `--sync`: reports every planned action (copy, delete, create directory, create symlink, hard link) to stdout without modifying any files. Requires `--sync` or `--sync-full`.
-- *(xcp)* New `--sync` option to mirror a source directory onto a destination: copies new or changed files (compared by mtime + size + permissions), recreates symlinks whose target changed, and deletes destination entries absent from the source. Equivalent to `rsync` without block-level deltas. Incompatible with `--no-clobber`; requires exactly one source directory.
+- *(xcp)* New `--dry-run` flag for `--sync`: reports every planned action (copy, metadata update, delete, create directory, create symlink, hard link) to stdout without modifying any files. Requires `--sync` or `--sync-full`.
+- *(xcp)* New `--sync` option to mirror a source directory onto a destination: copies new or changed files (compared by mtime + size), updates metadata in-place when only metadata changed, recreates symlinks whose target changed, and deletes destination entries absent from the source. Equivalent to `rsync` without block-level deltas. Incompatible with `--no-clobber`; requires exactly one source directory.
 - *(xcp)* New `--hardlinks` flag for `--sync`: detects files that share an inode in the source and recreates the same hard-link structure in the destination. Type conflicts at the destination (symlink or directory where a hard link is expected) are resolved automatically.
 - *(xcp)* New `--special` flag: enables copying of special files (character devices, block devices, sockets, FIFOs) during `--sync`. Without this flag, special files are skipped. Also enables block-device copying in normal (non-sync) mode.
-- *(xcp)* New `--xattrs` flag for `--sync`: synchronises extended attributes (including POSIX ACLs, stored as xattrs on Linux) even for files that are otherwise unchanged (same mtime, size, permissions). Requires `--sync`.
+- *(xcp)* New `--xattrs` flag for `--sync`: synchronises extended attributes (including POSIX ACLs, stored as xattrs on Linux) even for files and directories that are otherwise unchanged (same mtime and size). Requires `--sync`.
 - *(xcp)* New `--sync-full` flag: activates all sync-related options at once (`--sync --hardlinks --special --xattrs --ownership`); implies `--sync` so it need not be specified separately.
-- *(xcp)* `--sync` now synchronises mtime/atime and permissions of directories, not only of files. Directory timestamps are applied in a dedicated post-pass (deepest-first) after all copy workers have finished, so workers creating files inside directories cannot overwrite the applied timestamps.
+- *(xcp)* `--sync` now synchronises ownership, xattrs, permissions, and `atime`/`mtime` of directories (including read-only or unreadable directories such as `0555`/`0111`/`0000`) in a dedicated bottom-up post-pass after copy workers and deletion finish.
 
 ## [0.24.9](https://github.com/tarka/xcp/compare/xcp-v0.24.8...xcp-v0.24.9) - 2026-10-27
 

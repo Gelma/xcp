@@ -63,23 +63,25 @@ Drivers send `StatusUpdate` messages through the `StatusUpdater` trait; `Channel
 
 `xcp --sync src/ dst/` makes `dst/` identical to `src/` without rsync-style block deltas:
 
-- **skip** files where mtime (nanosecond precision) + size + permissions all match
-- **copy** files that are new or changed; if the destination file is read-only the owner write bit is temporarily added so `File::create` can overwrite it, then `copy_permissions` restores the correct mode
-- **recreate** symlinks whose target changed
-- **replace** entries whose type conflicts (source dir / dest file or vice versa)
-- **delete** destination entries absent from the source: subtree roots are identified (paths whose parent is not also being deleted) and removed in parallel across `num_cpus` worker threads via `parallel_delete()`, each using `remove_dir_all`
+- **skip** files where mtime (nanosecond precision) + size + metadata all match
+- **update metadata in-place** when size and mtime match but permissions, atime, ownership (`--ownership`), or xattrs/ACLs (`--xattrs`) differ — without re-copying file data
+- **copy** files that are new or whose size/mtime changed; existing targets are unlinked before `File::create` so read-only files (`0444`), stale xattrs/ACLs, and unrelated hard links in `dst` are handled cleanly
+- **recreate** symlinks whose target changed, and sync symlink ownership/timestamps
+- **replace** entries whose type conflicts (source dir / dest file, FIFO, symlink, etc.)
+- **delete** destination entries absent from the source after copy workers finish: subtree roots are identified and removed in parallel across `num_cpus` worker threads via `delete_stale()` / `parallel_delete()`, restoring owner write bits on read-only directories if needed
+- **finalise directories** bottom-up (`sync_dir_metadata()`) after copy workers and deletion finish, applying ownership, xattrs, permissions (including read-only/unreadable dirs like `0555`/`0111`), and `atime`/`mtime` via `utimensat`
 
-Implemented in `libxcp/src/operations.rs` as `sync_walker()` and `parallel_delete()`, called by the `parfile` driver when `Config::sync` is true. Incompatible with `--no-clobber`; requires exactly one source directory.
+Implemented in `libxcp/src/operations.rs` as `sync_walker()`, `delete_stale()`, and `sync_dir_metadata()`, supported by both `parfile` and `parblock` drivers when `Config::sync` is true. Incompatible with `--no-clobber`; requires exactly one source directory.
 
 ### `--sync`-related flags
 
 | Flag | Config field | Effect |
 |---|---|---|
 | `--hardlinks` | `preserve_hardlinks` | Detect shared inodes in source; recreate hard-link groups in dest. First occurrence is copied synchronously (walker thread) so subsequent links can be created immediately. Type conflicts at dest (symlink/dir where a link is expected) are removed first. |
-| `--special` | `copy_special` | Sync special files (char/block devices, sockets, FIFOs). Without this flag, special files are skipped in `--sync`. Also enables block-device copying in normal mode. |
-| `--xattrs` | `copy_xattrs` | Update extended attributes (incl. POSIX ACLs on Linux) for files that are otherwise unchanged. `sync_xattrs()` in `libfs` handles path-based xattr diff/apply. |
+| `--special` | `copy_special` | Sync special files (char/block devices, sockets, FIFOs) with `rdev`, permissions, ownership, xattrs, and timestamps. Without this flag, special files are skipped in `--sync`. Also enables block-device copying in normal mode. |
+| `--xattrs` | `copy_xattrs` | Update extended attributes (incl. POSIX ACLs on Linux) for files and directories that are otherwise unchanged. `sync_xattrs()` in `libfs` handles path-based xattr diff/apply. |
 | `--sync-full` | (aggregate) | Implies `--sync --hardlinks --special --xattrs --ownership`. Handled in `Config::from(&Opts)`. |
-| `--dry-run` | `dry_run` | Print every planned action (`would copy`, `would delete`, `would create dir`, etc.) without modifying any files. Actions are emitted as `StatusUpdate::Notice(String)` so the library stays I/O-free; the binary prints them. All write paths in `sync_walker` are gated on `!config.dry_run`; `parallel_delete` and `sync_dir_timestamps` are skipped entirely. Requires `--sync` or `--sync-full`. |
+| `--dry-run` | `dry_run` | Print every planned action (`would copy`, `would update metadata`, `would delete`, `would create dir`, etc.) without modifying any files or directories. Actions are emitted as `StatusUpdate::Notice(String)` so the library stays I/O-free; the binary prints them and disables the progress bar. Requires `--sync` or `--sync-full`. |
 
 ## Feature Flags
 
