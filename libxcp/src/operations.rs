@@ -15,7 +15,8 @@
  */
 
 use std::collections::{HashMap, HashSet};
-use std::os::unix::fs::{chown, MetadataExt, PermissionsExt};
+use std::io::ErrorKind;
+use std::os::unix::fs::{chown, lchown, symlink, MetadataExt, PermissionsExt};
 use std::{cmp, thread};
 use std::fs::{self, canonicalize, create_dir_all, read_link, File, Metadata};
 use std::path::{Path, PathBuf};
@@ -23,7 +24,9 @@ use std::sync::Arc;
 
 use crossbeam_channel as cbc;
 use libfs::{
-    allocate_file, copy_file_bytes, copy_owner, copy_permissions, copy_timestamps, next_sparse_segments, probably_sparse, reflink, sync, sync_xattrs, FileType
+    allocate_file, copy_file_bytes, copy_node, copy_owner, copy_permissions,
+    copy_timestamps, copy_timestamps_path, next_sparse_segments, probably_sparse,
+    reflink, sync, sync_xattrs, xattrs_differ, FileType,
 };
 use log::{debug, error, info, warn};
 use walkdir::WalkDir;
@@ -292,45 +295,210 @@ fn empty_path(path: &Path) -> bool {
     *path == PathBuf::new()
 }
 
-/// Return true when a source file must be copied over an existing destination
-/// file. Compares mtime (nanosecond precision), size, and optionally permissions.
-fn needs_copy(src: &Metadata, dst: &Metadata, config: &Config) -> bool {
+/// Ensure `dir` (and recursively any subdirectories) has owner `rwx` (`0o700`)
+/// so `remove_dir_all` can delete read-only directory trees.
+fn make_dirs_writable(dir: &Path) {
+    if let Ok(meta) = dir.symlink_metadata()
+        && meta.file_type().is_dir()
+    {
+        if meta.mode() & 0o700 != 0o700 {
+            let mut perms = meta.permissions();
+            perms.set_mode(meta.mode() | 0o700);
+            let _ = fs::set_permissions(dir, perms);
+        }
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.symlink_metadata()
+                    .map(|m| m.file_type().is_dir())
+                    .unwrap_or(false)
+                {
+                    make_dirs_writable(&p);
+                }
+            }
+        }
+    }
+}
+
+/// Remove a directory tree even if some directories inside it lack write
+/// permissions (e.g. `0555`).
+pub fn remove_dir_all_writable(path: &Path) -> Result<()> {
+    match fs::remove_dir_all(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == ErrorKind::PermissionDenied => {
+            make_dirs_writable(path);
+            fs::remove_dir_all(path)?;
+            Ok(())
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Ensure a destination directory has owner `rwx` (`0o700`) during the sync
+/// walk so copy workers and deletion can modify entries inside it. Final
+/// permissions are applied bottom-up by `sync_dir_metadata()`.
+fn ensure_dir_writable(dir: &Path) -> Result<()> {
+    if let Ok(meta) = dir.symlink_metadata()
+        && meta.file_type().is_dir()
+        && meta.mode() & 0o700 != 0o700
+    {
+        let mut perms = meta.permissions();
+        perms.set_mode(meta.mode() | 0o700);
+        fs::set_permissions(dir, perms)?;
+    }
+    Ok(())
+}
+
+/// Copy a special file (FIFO, socket, char/block device) and apply its metadata.
+pub fn copy_special_file(from: &Path, to: &Path, config: &Config) -> Result<()> {
+    if let Ok(m) = to.symlink_metadata() {
+        if config.no_clobber {
+            return Err(XcpError::DestinationExists(
+                "Destination file exists and --no-clobber is set.",
+                to.to_path_buf(),
+            )
+            .into());
+        }
+        if m.file_type().is_dir() {
+            remove_dir_all_writable(to)?;
+        } else {
+            fs::remove_file(to)?;
+        }
+    }
+    copy_node(from, to)?;
+    if let Ok(src_meta) = from.symlink_metadata() {
+        if config.ownership
+            && let Err(e) = lchown(to, Some(src_meta.uid()), Some(src_meta.gid()))
+        {
+            warn!("Failed to copy ownership for special file {to:?}: {e}");
+        }
+        if config.copy_xattrs
+            && let Err(e) = sync_xattrs(from, to)
+        {
+            warn!("Failed to sync xattrs for special file {to:?}: {e}");
+        }
+        if !config.no_perms {
+            fs::set_permissions(to, src_meta.permissions())?;
+        }
+        if !config.no_timestamps {
+            copy_timestamps_path(&src_meta, to)?;
+        }
+    }
+    Ok(())
+}
+
+/// Return true when a source file's content must be re-copied over an existing
+/// destination file. Compares size and (unless `--no-timestamps` is set) mtime
+/// at nanosecond precision. Metadata-only differences (permissions, atime,
+/// ownership, xattrs) do not trigger a data re-copy.
+fn needs_content_copy(src: &Metadata, dst: &Metadata, config: &Config) -> bool {
     if src.len() != dst.len() {
         return true;
     }
-    if src.mtime() != dst.mtime() || src.mtime_nsec() != dst.mtime_nsec() {
-        return true;
-    }
-    if !config.no_perms && src.permissions() != dst.permissions() {
+    if !config.no_timestamps
+        && (src.mtime() != dst.mtime() || src.mtime_nsec() != dst.mtime_nsec())
+    {
         return true;
     }
     false
 }
 
-/// Walk `source`, emitting copy/link/special operations for entries that are
-/// new or changed relative to `dest`, then delete any `dest` entries that are
-/// no longer present in `source`. The combination makes `dest` identical to
-/// `source` without using rsync-style block deltas.
+/// Synchronise metadata (ownership, xattrs, permissions, timestamps) in-place
+/// for an entry whose content/type already matches. Applies changes in strict
+/// POSIX order: `lchown` -> `sync_xattrs` -> `set_permissions` -> `utimensat`.
+fn sync_entry_metadata(
+    from: &Path,
+    target: &Path,
+    src_meta: &Metadata,
+    dst_meta: &Metadata,
+    is_symlink: bool,
+    config: &Config,
+    stats: &Arc<dyn StatusUpdater>,
+) -> Result<()> {
+    let need_owner = config.ownership
+        && (src_meta.uid() != dst_meta.uid() || src_meta.gid() != dst_meta.gid());
+    let need_xattrs = !is_symlink && config.copy_xattrs && xattrs_differ(from, target);
+    let need_perms = !is_symlink
+        && !config.no_perms
+        && ((src_meta.mode() & 0o7777) != (dst_meta.mode() & 0o7777)
+            || need_owner
+            || need_xattrs);
+    let need_times = !config.no_timestamps
+        && (src_meta.mtime() != dst_meta.mtime()
+            || src_meta.mtime_nsec() != dst_meta.mtime_nsec()
+            || src_meta.atime() != dst_meta.atime()
+            || src_meta.atime_nsec() != dst_meta.atime_nsec());
+
+    if !need_owner && !need_xattrs && !need_perms && !need_times {
+        return Ok(());
+    }
+
+    if config.dry_run {
+        stats.send(StatusUpdate::Notice(format!(
+            "would update metadata: {}",
+            target.display()
+        )))?;
+        return Ok(());
+    }
+
+    if need_owner
+        && let Err(e) = lchown(target, Some(src_meta.uid()), Some(src_meta.gid()))
+    {
+        warn!("Failed to sync ownership for {target:?}: {e}");
+    }
+    if need_xattrs
+        && let Err(e) = sync_xattrs(from, target)
+    {
+        warn!("Failed to sync xattrs for {from:?}: {e}");
+    }
+    if need_perms {
+        fs::set_permissions(target, src_meta.permissions())?;
+    }
+    if need_times {
+        copy_timestamps_path(src_meta, target)?;
+    }
+
+    Ok(())
+}
+
+/// Check whether two special files have the same type and (for devices) device ID.
+fn special_matches(src_meta: &Metadata, dst_meta: &Metadata) -> bool {
+    let src_ft = FileType::from(src_meta.file_type());
+    let dst_ft = FileType::from(dst_meta.file_type());
+    match (src_ft, dst_ft) {
+        (FileType::Socket, FileType::Socket) | (FileType::Fifo, FileType::Fifo) => true,
+        (FileType::Char, FileType::Char) | (FileType::Block, FileType::Block) => {
+            src_meta.rdev() == dst_meta.rdev()
+        }
+        _ => false,
+    }
+}
+
+/// Walk `source`, emitting copy/special operations for entries that are new or
+/// changed relative to `dest`, and updating metadata in-place for unchanged
+/// entries. Returns the set of relative paths present in `source` so stale
+/// destination entries can be removed after all copy workers finish.
 pub fn sync_walker(
     source: &Path,
     dest: &Path,
     config: &Arc<Config>,
     work_tx: cbc::Sender<Operation>,
     stats: Arc<dyn StatusUpdater>,
-) -> Result<()> {
+) -> Result<HashSet<PathBuf>> {
     debug!("Starting sync walk worker {:?}", thread::current().id());
 
-    if !dest.exists() {
+    if !config.dry_run && !dest.exists() {
         create_dir_all(dest)?;
     }
 
     let mut source_relpaths: HashSet<PathBuf> = HashSet::new();
-    // Maps (dev, ino) of hard-linked source files to the first dest path written.
-    let mut hardlink_map: HashMap<(u64, u64), PathBuf> = HashMap::new();
+    // Maps (dev, ino) of hard-linked source files to (first_dest_path, was_copied).
+    let mut hardlink_map: HashMap<(u64, u64), (PathBuf, bool)> = HashMap::new();
     let gitignore = parse_ignore(source, config)?;
 
     for entry in WalkDir::new(source)
-        .follow_root_links(false)
+        .follow_root_links(config.dereference)
+        .follow_links(config.dereference)
         .into_iter()
         .filter_entry(|e| ignore_filter(e, &gitignore))
     {
@@ -343,10 +511,12 @@ pub fn sync_walker(
             epath.clone()
         };
 
-        let meta = from.symlink_metadata()?;
+        let meta = if config.dereference {
+            from.metadata()?
+        } else {
+            from.symlink_metadata()?
+        };
         let rel = epath.strip_prefix(source)?;
-        source_relpaths.insert(rel.to_path_buf());
-
         let target = if !empty_path(rel) {
             dest.join(rel)
         } else {
@@ -356,10 +526,14 @@ pub fn sync_walker(
         let ft = FileType::from(meta.file_type());
         match ft {
             FileType::Dir => {
+                source_relpaths.insert(rel.to_path_buf());
                 match target.symlink_metadata() {
                     Ok(m) if !m.file_type().is_dir() => {
                         if config.dry_run {
-                            stats.send(StatusUpdate::Notice(format!("would replace with dir: {}", target.display())))?;
+                            stats.send(StatusUpdate::Notice(format!(
+                                "would replace with dir: {}",
+                                target.display()
+                            )))?;
                         } else {
                             debug!("Sync: removing non-directory blocking {target:?}");
                             fs::remove_file(&target)?;
@@ -368,7 +542,10 @@ pub fn sync_walker(
                     }
                     Err(_) => {
                         if config.dry_run {
-                            stats.send(StatusUpdate::Notice(format!("would create dir: {}", target.display())))?;
+                            stats.send(StatusUpdate::Notice(format!(
+                                "would create dir: {}",
+                                target.display()
+                            )))?;
                         } else {
                             debug!("Sync: creating directory {target:?}");
                             if let Err(err) = create_dir_all(&target) {
@@ -378,53 +555,52 @@ pub fn sync_walker(
                             }
                         }
                     }
-                    Ok(_) => {} // already a directory
+                    Ok(dst_meta) => {
+                        if config.dry_run {
+                            sync_entry_metadata(
+                                &from, &target, &meta, &dst_meta, false, config, &stats,
+                            )?;
+                        }
+                    }
                 }
                 if !config.dry_run {
-                    if config.ownership {
-                        if let Err(e) = chown(&target, Some(meta.uid()), Some(meta.gid())) {
-                            warn!("Failed to copy directory ownership: {target:?}: {e}");
-                        }
-                    }
-                    if !config.no_perms {
-                        if let Ok(dst_meta) = target.symlink_metadata() {
-                            if dst_meta.permissions() != meta.permissions() {
-                                fs::set_permissions(&target, meta.permissions())?;
-                            }
-                        }
-                    }
-                    if config.copy_xattrs {
-                        if let Err(e) = sync_xattrs(&from, &target) {
-                            warn!("Failed to sync xattrs for directory {from:?}: {e}");
-                        }
-                    }
+                    // Keep target writable while workers/deletion run inside it;
+                    // sync_dir_metadata() applies final owner/xattrs/perms/times.
+                    ensure_dir_writable(&target)?;
                 }
             }
 
             FileType::File => {
+                source_relpaths.insert(rel.to_path_buf());
                 if config.preserve_hardlinks && meta.nlink() > 1 {
                     let key = (meta.dev(), meta.ino());
-                    if let Some(first_dest) = hardlink_map.get(&key).cloned() {
-                        // Subsequent occurrence of the same inode: ensure dest is
-                        // a hard link to first_dest, handling any type conflicts.
-                        let needs_relink = match target.symlink_metadata() {
-                            Err(_) => true, // target absent
-                            Ok(dst_meta) if !dst_meta.file_type().is_file() => true, // wrong type (dir or symlink)
-                            Ok(dst_meta) => match first_dest.symlink_metadata() {
-                                Ok(fd_meta) => {
-                                    dst_meta.ino() != fd_meta.ino()
-                                        || dst_meta.dev() != fd_meta.dev()
-                                }
-                                Err(_) => true, // first_dest gone
-                            },
+                    if let Some((first_dest, first_copied)) = hardlink_map.get(&key).cloned() {
+                        let needs_relink = if first_copied && config.dry_run {
+                            true
+                        } else {
+                            match target.symlink_metadata() {
+                                Err(_) => true,
+                                Ok(dst_meta) if !dst_meta.file_type().is_file() => true,
+                                Ok(dst_meta) => match first_dest.symlink_metadata() {
+                                    Ok(fd_meta) => {
+                                        dst_meta.ino() != fd_meta.ino()
+                                            || dst_meta.dev() != fd_meta.dev()
+                                    }
+                                    Err(_) => true,
+                                },
+                            }
                         };
                         if needs_relink {
                             if config.dry_run {
-                                stats.send(StatusUpdate::Notice(format!("would hard link: {} -> {}", target.display(), first_dest.display())))?;
+                                stats.send(StatusUpdate::Notice(format!(
+                                    "would hard link: {} -> {}",
+                                    target.display(),
+                                    first_dest.display()
+                                )))?;
                             } else {
                                 if let Ok(m) = target.symlink_metadata() {
                                     if m.file_type().is_dir() {
-                                        fs::remove_dir_all(&target)?;
+                                        remove_dir_all_writable(&target)?;
                                     } else {
                                         fs::remove_file(&target)?;
                                     }
@@ -436,32 +612,33 @@ pub fn sync_walker(
                             debug!("Sync: skip unchanged hard-link {from:?}");
                         }
                     } else {
-                        // First occurrence of this inode: copy synchronously so
-                        // subsequent occurrences can hard-link to it immediately.
-                        hardlink_map.insert(key, target.clone());
-                        let should_copy = match target.symlink_metadata() {
-                            Err(_) => true,
-                            Ok(dst_meta) => {
-                                if dst_meta.file_type().is_dir() {
-                                    fs::remove_dir_all(&target)?;
-                                    true
-                                } else if dst_meta.file_type().is_symlink() {
-                                    fs::remove_file(&target)?;
-                                    true
-                                } else {
-                                    needs_copy(&meta, &dst_meta, config)
+                        let (is_conflict, should_copy, existing_meta) =
+                            match target.symlink_metadata() {
+                                Err(_) => (false, true, None),
+                                Ok(dst_meta) if !dst_meta.file_type().is_file() => {
+                                    (true, true, Some(dst_meta))
                                 }
-                            }
-                        };
+                                Ok(dst_meta) => {
+                                    let copy = needs_content_copy(&meta, &dst_meta, config);
+                                    (false, copy, Some(dst_meta))
+                                }
+                            };
+                        hardlink_map.insert(key, (target.clone(), should_copy));
                         if should_copy {
                             if config.dry_run {
-                                stats.send(StatusUpdate::Notice(format!("would copy: {} -> {}", from.display(), target.display())))?;
+                                stats.send(StatusUpdate::Notice(format!(
+                                    "would copy: {} -> {}",
+                                    from.display(),
+                                    target.display()
+                                )))?;
                             } else {
-                                if let Ok(dst_meta) = target.symlink_metadata() {
-                                    if dst_meta.is_file() && dst_meta.mode() & 0o200 == 0 {
-                                        let mut perms = dst_meta.permissions();
-                                        perms.set_mode(dst_meta.mode() | 0o200);
-                                        fs::set_permissions(&target, perms)?;
+                                if is_conflict
+                                    && let Some(dst_meta) = existing_meta
+                                {
+                                    if dst_meta.file_type().is_dir() {
+                                        remove_dir_all_writable(&target)?;
+                                    } else {
+                                        fs::remove_file(&target)?;
                                     }
                                 }
                                 debug!("Sync: copy (hard-link first) {from:?} -> {target:?}");
@@ -470,115 +647,123 @@ pub fn sync_walker(
                                 hdl.copy_file(&stats)?;
                                 hdl.finalise()?;
                             }
-                        } else {
-                            if !config.dry_run && config.copy_xattrs {
-                                if let Err(e) = sync_xattrs(&from, &target) {
-                                    warn!("Failed to sync xattrs {from:?}: {e}");
-                                }
-                            }
-                            debug!("Sync: skip unchanged (hard-link first) {from:?}");
+                        } else if let Some(dst_meta) = existing_meta {
+                            sync_entry_metadata(
+                                &from, &target, &meta, &dst_meta, false, config, &stats,
+                            )?;
                         }
                     }
                 } else {
-                    // Regular file (no hard-link preservation).
-                    let should_copy = match target.symlink_metadata() {
-                        Err(_) => true,
-                        Ok(dst_meta) => {
-                            if dst_meta.file_type().is_dir() {
-                                fs::remove_dir_all(&target)?;
-                                true
-                            } else if dst_meta.file_type().is_symlink() {
-                                fs::remove_file(&target)?;
-                                true
-                            } else {
-                                needs_copy(&meta, &dst_meta, config)
+                    let (is_conflict, should_copy, existing_meta) =
+                        match target.symlink_metadata() {
+                            Err(_) => (false, true, None),
+                            Ok(dst_meta) if !dst_meta.file_type().is_file() => {
+                                (true, true, Some(dst_meta))
                             }
-                        }
-                    };
+                            Ok(dst_meta) => {
+                                let copy = needs_content_copy(&meta, &dst_meta, config);
+                                (false, copy, Some(dst_meta))
+                            }
+                        };
                     if should_copy {
                         if config.dry_run {
-                            stats.send(StatusUpdate::Notice(format!("would copy: {} -> {}", from.display(), target.display())))?;
+                            stats.send(StatusUpdate::Notice(format!(
+                                "would copy: {} -> {}",
+                                from.display(),
+                                target.display()
+                            )))?;
                         } else {
-                            // If the existing destination file is not writable,
-                            // add the owner write bit so File::create() can
-                            // overwrite it. copy_permissions() will restore the
-                            // correct permissions once the copy is complete.
-                            if let Ok(dst_meta) = target.symlink_metadata() {
-                                if dst_meta.is_file() && dst_meta.mode() & 0o200 == 0 {
-                                    let mut perms = dst_meta.permissions();
-                                    perms.set_mode(dst_meta.mode() | 0o200);
-                                    fs::set_permissions(&target, perms)?;
+                            if is_conflict
+                                && let Some(dst_meta) = existing_meta
+                            {
+                                if dst_meta.file_type().is_dir() {
+                                    remove_dir_all_writable(&target)?;
+                                } else {
+                                    fs::remove_file(&target)?;
                                 }
                             }
                             debug!("Sync: copy {from:?} -> {target:?}");
                             stats.send(StatusUpdate::Size(meta.len()))?;
                             work_tx.send(Operation::Copy(from, target))?;
                         }
-                    } else {
-                        if !config.dry_run && config.copy_xattrs {
-                            if let Err(e) = sync_xattrs(&from, &target) {
-                                warn!("Failed to sync xattrs {from:?}: {e}");
-                            }
-                        }
-                        debug!("Sync: skip unchanged {from:?}");
+                    } else if let Some(dst_meta) = existing_meta {
+                        sync_entry_metadata(
+                            &from, &target, &meta, &dst_meta, false, config, &stats,
+                        )?;
                     }
                 }
             }
 
             FileType::Symlink => {
+                source_relpaths.insert(rel.to_path_buf());
                 let link_target = read_link(&from)?;
-                let should_link = match target.symlink_metadata() {
-                    Err(_) => true,
+                let (should_link, existing_meta) = match target.symlink_metadata() {
+                    Err(_) => (true, None),
+                    Ok(dst_meta) if !dst_meta.file_type().is_symlink() => (true, Some(dst_meta)),
                     Ok(dst_meta) => {
-                        if !dst_meta.file_type().is_symlink() {
-                            true
-                        } else {
-                            read_link(&target)? != link_target
-                        }
+                        let same = read_link(&target)? == link_target;
+                        (!same, Some(dst_meta))
                     }
                 };
                 if should_link {
                     if config.dry_run {
-                        stats.send(StatusUpdate::Notice(format!("would create symlink: {} -> {}", target.display(), link_target.display())))?;
+                        stats.send(StatusUpdate::Notice(format!(
+                            "would create symlink: {} -> {}",
+                            target.display(),
+                            link_target.display()
+                        )))?;
                     } else {
-                        if target.symlink_metadata().is_ok() {
-                            if target.symlink_metadata().map(|m| m.file_type().is_dir()).unwrap_or(false) {
-                                fs::remove_dir_all(&target)?;
+                        if let Some(dst_meta) = existing_meta {
+                            if dst_meta.file_type().is_dir() {
+                                remove_dir_all_writable(&target)?;
                             } else {
                                 fs::remove_file(&target)?;
                             }
                         }
                         debug!("Sync: symlink {link_target:?} -> {target:?}");
-                        work_tx.send(Operation::Link(link_target, target))?;
+                        symlink(&link_target, &target)?;
+                        if config.ownership
+                            && let Err(e) = lchown(&target, Some(meta.uid()), Some(meta.gid()))
+                        {
+                            warn!("Failed to copy symlink ownership {target:?}: {e}");
+                        }
+                        if !config.no_timestamps
+                            && let Err(e) = copy_timestamps_path(&meta, &target)
+                        {
+                            warn!("Failed to copy symlink timestamps {target:?}: {e}");
+                        }
                     }
-                } else {
-                    debug!("Sync: skip unchanged symlink {from:?}");
+                } else if let Some(dst_meta) = existing_meta {
+                    sync_entry_metadata(
+                        &from, &target, &meta, &dst_meta, true, config, &stats,
+                    )?;
                 }
             }
 
-            FileType::Socket | FileType::Char | FileType::Fifo => {
+            FileType::Socket | FileType::Char | FileType::Fifo | FileType::Block => {
                 if config.copy_special {
-                    if config.dry_run {
-                        stats.send(StatusUpdate::Notice(format!("would copy special: {} -> {}", from.display(), target.display())))?;
-                    } else {
-                        debug!("Sync: special file {from:?} -> {target:?}");
-                        work_tx.send(Operation::Special(from, target))?;
+                    source_relpaths.insert(rel.to_path_buf());
+                    match target.symlink_metadata() {
+                        Ok(dst_meta) if special_matches(&meta, &dst_meta) => {
+                            sync_entry_metadata(
+                                &from, &target, &meta, &dst_meta, false, config, &stats,
+                            )?;
+                        }
+                        _ => {
+                            if config.dry_run {
+                                stats.send(StatusUpdate::Notice(format!(
+                                    "would copy special: {} -> {}",
+                                    from.display(),
+                                    target.display()
+                                )))?;
+                            } else {
+                                debug!("Sync: special file {from:?} -> {target:?}");
+                                work_tx.send(Operation::Special(from, target))?;
+                            }
+                        }
                     }
                 } else {
                     debug!("Sync: skip special file {from:?}");
-                }
-            }
-
-            FileType::Block => {
-                if config.copy_special {
-                    if config.dry_run {
-                        stats.send(StatusUpdate::Notice(format!("would copy special: {} -> {}", from.display(), target.display())))?;
-                    } else {
-                        debug!("Sync: block device {from:?} -> {target:?}");
-                        work_tx.send(Operation::Special(from, target))?;
-                    }
-                } else {
-                    debug!("Sync: skip block device {from:?}");
                 }
             }
 
@@ -589,55 +774,74 @@ pub fn sync_walker(
         }
     }
 
-    // Delete destination entries absent from source. Collect all such paths,
-    // then identify the subtree roots — paths whose parent is not also being
-    // deleted — and remove each root in parallel using remove_dir_all.
-    // This avoids the contents-first ordering constraint and lets multiple
-    // independent subtrees be removed concurrently.
-    if dest.is_dir() {
-        let all_to_delete: Vec<PathBuf> = WalkDir::new(dest)
-            .into_iter()
-            .filter_map(|e| e.ok())
-            .filter(|e| {
-                let rel = match e.path().strip_prefix(dest) {
-                    Ok(r) => r,
-                    Err(_) => return false,
-                };
-                !empty_path(rel) && !source_relpaths.contains(rel)
-            })
-            .map(|e| e.into_path())
-            .collect();
+    debug!("Sync walk-worker finished: {:?}", thread::current().id());
+    Ok(source_relpaths)
+}
 
-        if !all_to_delete.is_empty() {
-            // Keep only the top-most paths so remove_dir_all handles subtrees.
-            let delete_set: HashSet<&Path> = all_to_delete.iter().map(PathBuf::as_path).collect();
-            let roots: Vec<PathBuf> = all_to_delete
-                .iter()
-                .filter(|p| {
-                    p.parent()
-                        .map(|parent| !delete_set.contains(parent))
-                        .unwrap_or(true)
-                })
-                .cloned()
-                .collect();
-
-            if config.dry_run {
-                for path in &roots {
-                    stats.send(StatusUpdate::Notice(format!("would delete: {}", path.display())))?;
-                }
-            } else {
-                parallel_delete(roots, config.num_workers())?;
-            }
-        }
+/// Delete destination entries absent from `source_relpaths`. Must run after
+/// copy workers have finished so backup/copy operations do not race with scans.
+/// Identifies subtree roots — paths whose parent is not also being deleted —
+/// and removes each root in parallel across `config.num_workers()` threads.
+pub fn delete_stale(
+    dest: &Path,
+    source_relpaths: &HashSet<PathBuf>,
+    config: &Config,
+    stats: &Arc<dyn StatusUpdater>,
+) -> Result<()> {
+    let is_dir = dest
+        .symlink_metadata()
+        .map(|m| m.file_type().is_dir())
+        .unwrap_or(false);
+    if !is_dir {
+        return Ok(());
     }
 
-    debug!("Sync walk-worker finished: {:?}", thread::current().id());
+    let all_to_delete: Vec<PathBuf> = WalkDir::new(dest)
+        .follow_root_links(false)
+        .into_iter()
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            let rel = match e.path().strip_prefix(dest) {
+                Ok(r) => r,
+                Err(_) => return false,
+            };
+            !empty_path(rel) && !source_relpaths.contains(rel)
+        })
+        .map(|e| e.into_path())
+        .collect();
+
+    if all_to_delete.is_empty() {
+        return Ok(());
+    }
+
+    let delete_set: HashSet<&Path> = all_to_delete.iter().map(PathBuf::as_path).collect();
+    let roots: Vec<PathBuf> = all_to_delete
+        .iter()
+        .filter(|p| {
+            p.parent()
+                .map(|parent| !delete_set.contains(parent))
+                .unwrap_or(true)
+        })
+        .cloned()
+        .collect();
+
+    if config.dry_run {
+        for path in &roots {
+            stats.send(StatusUpdate::Notice(format!(
+                "would delete: {}",
+                path.display()
+            )))?;
+        }
+    } else {
+        parallel_delete(roots, config.num_workers())?;
+    }
+
     Ok(())
 }
 
 /// Delete `roots` in parallel across `nworkers` threads. Each root is removed
-/// with `remove_dir_all` (directories) or `remove_file` (files/symlinks), so
-/// callers must pass only subtree roots — not individual descendants.
+/// with `remove_dir_all_writable` (directories) or `remove_file`
+/// (files/symlinks), so callers must pass only subtree roots.
 fn parallel_delete(roots: Vec<PathBuf>, nworkers: usize) -> Result<()> {
     let (tx, rx) = cbc::unbounded::<PathBuf>();
 
@@ -649,7 +853,7 @@ fn parallel_delete(roots: Vec<PathBuf>, nworkers: usize) -> Result<()> {
                     debug!("Sync: delete {path:?}");
                     match path.symlink_metadata() {
                         Err(_) => {} // already gone
-                        Ok(m) if m.is_dir() => fs::remove_dir_all(&path)?,
+                        Ok(m) if m.file_type().is_dir() => remove_dir_all_writable(&path)?,
                         Ok(_) => fs::remove_file(&path)?,
                     }
                 }
@@ -665,40 +869,51 @@ fn parallel_delete(roots: Vec<PathBuf>, nworkers: usize) -> Result<()> {
     drop(tx);
 
     for handle in handles {
-        handle.join()
+        handle
+            .join()
             .map_err(|_| XcpError::CopyError("Error in parallel delete".to_string()))??;
     }
 
     Ok(())
 }
 
-/// Apply timestamps (and permissions, if enabled) to all destination directories
-/// after all copy workers have finished. This must run as a post-pass because
-/// workers creating files inside directories update the directory mtime.
-/// Walks in `contents_first` order so innermost directories are stamped before
-/// their parents, preventing subsequent parent accesses from disturbing the
-/// already-set mtime.
-pub fn sync_dir_timestamps(source: &Path, dest: &Path, config: &Config) -> Result<()> {
-    if config.no_timestamps && config.no_perms {
+/// Apply directory metadata (ownership, xattrs, permissions, timestamps) to all
+/// destination directories after copy workers and stale deletion have finished.
+/// Walks in `contents_first` order so innermost directories are finalised
+/// before their parents, ensuring read-only permissions do not block child
+/// operations and parent accesses do not disturb child timestamps.
+pub fn sync_dir_metadata(source: &Path, dest: &Path, config: &Config) -> Result<()> {
+    if config.no_timestamps && config.no_perms && !config.ownership && !config.copy_xattrs {
         return Ok(());
     }
 
+    let gitignore = parse_ignore(source, config)?;
+
     for entry in WalkDir::new(source)
-        .follow_root_links(false)
+        .follow_root_links(config.dereference)
+        .follow_links(config.dereference)
         .contents_first(true)
         .into_iter()
+        .filter_entry(|e| ignore_filter(e, &gitignore))
     {
         let epath = match entry {
             Ok(e) => e.into_path(),
             Err(e) => {
-                warn!("Error walking source for dir timestamp sync: {e}");
+                warn!("Error walking source for dir metadata sync: {e}");
                 continue;
             }
         };
 
-        let meta = match epath.symlink_metadata() {
-            Ok(m) => m,
-            Err(_) => continue,
+        let meta = if config.dereference {
+            match epath.metadata() {
+                Ok(m) => m,
+                Err(_) => continue,
+            }
+        } else {
+            match epath.symlink_metadata() {
+                Ok(m) => m,
+                Err(_) => continue,
+            }
         };
         if !meta.file_type().is_dir() {
             continue;
@@ -714,34 +929,43 @@ pub fn sync_dir_timestamps(source: &Path, dest: &Path, config: &Config) -> Resul
             dest.join(rel)
         };
 
-        if !target.is_dir() {
-            continue;
-        }
-
-        let src_fd = match File::open(&epath) {
-            Ok(f) => f,
-            Err(e) => {
-                warn!("Cannot open source dir for timestamp sync {epath:?}: {e}");
-                continue;
-            }
-        };
-        let dst_fd = match File::open(&target) {
-            Ok(f) => f,
-            Err(e) => {
-                warn!("Cannot open dest dir for timestamp sync {target:?}: {e}");
-                continue;
-            }
+        let dst_meta = match target.symlink_metadata() {
+            Ok(m) if m.file_type().is_dir() => m,
+            _ => continue,
         };
 
-        if !config.no_perms {
-            if let Err(e) = copy_permissions(&src_fd, &dst_fd) {
-                warn!("Failed to sync permissions for directory {target:?}: {e}");
-            }
+        let need_owner = config.ownership
+            && (meta.uid() != dst_meta.uid() || meta.gid() != dst_meta.gid());
+        let need_xattrs = config.copy_xattrs && xattrs_differ(&epath, &target);
+        let need_perms = !config.no_perms
+            && ((meta.mode() & 0o7777) != (dst_meta.mode() & 0o7777)
+                || need_owner
+                || need_xattrs);
+        let need_times = !config.no_timestamps
+            && (meta.mtime() != dst_meta.mtime()
+                || meta.mtime_nsec() != dst_meta.mtime_nsec()
+                || meta.atime() != dst_meta.atime()
+                || meta.atime_nsec() != dst_meta.atime_nsec());
+
+        if need_owner
+            && let Err(e) = lchown(&target, Some(meta.uid()), Some(meta.gid()))
+        {
+            warn!("Failed to sync ownership for directory {target:?}: {e}");
         }
-        if !config.no_timestamps {
-            if let Err(e) = copy_timestamps(&src_fd, &dst_fd) {
-                warn!("Failed to sync timestamps for directory {target:?}: {e}");
-            }
+        if need_xattrs
+            && let Err(e) = sync_xattrs(&epath, &target)
+        {
+            warn!("Failed to sync xattrs for directory {target:?}: {e}");
+        }
+        if need_perms
+            && let Err(e) = fs::set_permissions(&target, meta.permissions())
+        {
+            warn!("Failed to sync permissions for directory {target:?}: {e}");
+        }
+        if need_times
+            && let Err(e) = copy_timestamps_path(&meta, &target)
+        {
+            warn!("Failed to sync timestamps for directory {target:?}: {e}");
         }
     }
 
