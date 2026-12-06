@@ -238,13 +238,14 @@ pub fn copy_sparse(infd: &File, outfd: &File) -> Result<u64> {
 /// Create a clone of a special file (unix socket, char-device, etc.)
 pub fn copy_node(src: &Path, dest: &Path) -> Result<()> {
     use std::os::unix::fs::MetadataExt;
-    let meta = src.metadata()?;
+    let meta = src.symlink_metadata()?;
     let rmode = RawMode::from(meta.permissions().mode());
     let mode = Mode::from_raw_mode(rmode);
     let ftype = FileType::from_raw_mode(rmode);
-    let dev = meta.dev();
+    let dev = meta.rdev();
 
     mknodat(CWD, dest, ftype, mode, dev)?;
+    std::fs::set_permissions(dest, meta.permissions())?;
     Ok(())
 }
 

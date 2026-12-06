@@ -47,10 +47,12 @@ pub use common::{
     copy_owner,
     copy_permissions,
     copy_timestamps,
+    copy_timestamps_path,
     is_same_file,
     merge_extents,
     sync,
     sync_xattrs,
+    xattrs_differ,
 };
 pub use errors::Error;
 

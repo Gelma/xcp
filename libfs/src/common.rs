@@ -16,26 +16,35 @@
 
 
 use log::{debug, warn};
-use rustix::fs::{fsync, ftruncate};
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
+use std::fs::{self, File, FileTimes, Metadata};
+use std::io::{ErrorKind, Read, Write};
+use std::os::unix::fs::{fchown, MetadataExt, PermissionsExt};
+use std::path::Path;
+use rustix::fs::{fsync, ftruncate, utimensat, AtFlags, Timespec, Timestamps, CWD};
 use rustix::io::{pread, pwrite};
 use std::cmp;
-use std::fs::{File, FileTimes};
-use std::io::{ErrorKind, Read, Write};
-use std::os::unix::fs::{fchown, MetadataExt};
-use std::path::Path;
 use xattr::FileExt;
 
 use crate::errors::{Result, Error};
 use crate::{Extent, XATTR_SUPPORTED, copy_sparse, probably_sparse, copy_file_bytes};
 
 fn copy_xattr(infd: &File, outfd: &File) -> Result<()> {
-    // FIXME: Flag for xattr.
     if XATTR_SUPPORTED {
         debug!("Starting xattr copy...");
         for attr in infd.list_xattr()? {
-            if let Some(val) = infd.get_xattr(&attr)? {
-                debug!("Copy xattr {attr:?}");
-                outfd.set_xattr(attr, val.as_slice())?;
+            match infd.get_xattr(&attr) {
+                Ok(Some(val)) => {
+                    debug!("Copy xattr {attr:?}");
+                    if let Err(e) = outfd.set_xattr(&attr, val.as_slice()) {
+                        warn!("Failed to set xattr {attr:?} on {outfd:?}: {e}");
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    warn!("Failed to get xattr {attr:?} from {infd:?}: {e}");
+                }
             }
         }
     }
@@ -74,6 +83,24 @@ pub fn copy_timestamps(infd: &File, outfd: &File) -> Result<()> {
         .set_modified(inmeta.modified()?);
     outfd.set_times(ftime)?;
 
+    Ok(())
+}
+
+/// Copy file timestamps using path-based `utimensat` with `SYMLINK_NOFOLLOW`.
+/// Works on directories without read permission (e.g. `0000`/`0111`), symlinks,
+/// and special files.
+pub fn copy_timestamps_path(src_meta: &Metadata, dst: &Path) -> Result<()> {
+    let times = Timestamps {
+        last_access: Timespec {
+            tv_sec: src_meta.atime() as _,
+            tv_nsec: src_meta.atime_nsec() as _,
+        },
+        last_modification: Timespec {
+            tv_sec: src_meta.mtime() as _,
+            tv_nsec: src_meta.mtime_nsec() as _,
+        },
+    };
+    utimensat(CWD, dst, &times, AtFlags::SYMLINK_NOFOLLOW)?;
     Ok(())
 }
 
@@ -178,6 +205,37 @@ pub fn merge_extents(extents: Vec<Extent>) -> Result<Vec<Extent>> {
 }
 
 
+/// Return true if extended attributes differ between `src` and `dst`.
+/// Returns `false` if xattrs are unsupported or cannot be listed.
+pub fn xattrs_differ(src: &Path, dst: &Path) -> bool {
+    if !XATTR_SUPPORTED {
+        return false;
+    }
+
+    let src_names: HashSet<OsString> = match xattr::list(src) {
+        Ok(attrs) => attrs.collect(),
+        Err(_) => return false,
+    };
+    let dst_names: HashSet<OsString> = match xattr::list(dst) {
+        Ok(attrs) => attrs.collect(),
+        Err(_) => return false,
+    };
+
+    if src_names != dst_names {
+        return true;
+    }
+
+    for name in &src_names {
+        let s_val = xattr::get(src, name).ok().flatten();
+        let d_val = xattr::get(dst, name).ok().flatten();
+        if s_val != d_val {
+            return true;
+        }
+    }
+
+    false
+}
+
 /// Synchronise xattrs from `src` to `dst` by path. Copies all xattrs present
 /// in `src` to `dst` and removes any xattrs present only in `dst`. Best-effort:
 /// individual failures are logged as warnings rather than propagated. Does nothing
@@ -186,36 +244,91 @@ pub fn sync_xattrs(src: &Path, dst: &Path) -> Result<()> {
     if !XATTR_SUPPORTED {
         return Ok(());
     }
-    use std::collections::HashSet;
-    use std::ffi::OsString;
 
-    let src_attrs: HashSet<OsString> = match xattr::list(src) {
-        Ok(attrs) => attrs.collect(),
+    let src_attrs: HashMap<OsString, Vec<u8>> = match xattr::list(src) {
+        Ok(attrs) => {
+            let mut map = HashMap::new();
+            for name in attrs {
+                match xattr::get(src, &name) {
+                    Ok(Some(val)) => {
+                        map.insert(name, val);
+                    }
+                    Ok(None) => {}
+                    Err(e) => warn!("Failed to get xattr {name:?} from {src:?}: {e}"),
+                }
+            }
+            map
+        }
         Err(e) => {
             warn!("Failed to list xattrs for {src:?}: {e}");
             return Ok(());
         }
     };
 
-    for name in &src_attrs {
-        match xattr::get(src, name) {
-            Ok(Some(val)) => {
-                if let Err(e) = xattr::set(dst, name, &val) {
-                    warn!("Failed to set xattr {name:?} on {dst:?}: {e}");
+    let dst_attrs: HashMap<OsString, Vec<u8>> = match xattr::list(dst) {
+        Ok(attrs) => {
+            let mut map = HashMap::new();
+            for name in attrs {
+                if let Ok(Some(val)) = xattr::get(dst, &name) {
+                    map.insert(name, val);
                 }
             }
-            Ok(None) => {}
-            Err(e) => warn!("Failed to get xattr {name:?} from {src:?}: {e}"),
+            map
+        }
+        Err(e) => {
+            warn!("Failed to list xattrs for {dst:?}: {e}");
+            return Ok(());
+        }
+    };
+
+    let mut to_set: Vec<(&OsString, &[u8])> = Vec::new();
+    for (name, val) in &src_attrs {
+        if dst_attrs.get(name).map(|v| v.as_slice()) != Some(val.as_slice()) {
+            to_set.push((name, val.as_slice()));
+        }
+    }
+    let to_remove: Vec<&OsString> = dst_attrs
+        .keys()
+        .filter(|name| !src_attrs.contains_key(*name))
+        .collect();
+
+    if to_set.is_empty() && to_remove.is_empty() {
+        return Ok(());
+    }
+
+    // Temporarily add owner write bit if dst is a non-symlink without 0o200,
+    // because xattr modifications on user.* fail with EACCES on read-only entries.
+    let mut added_write = false;
+    if let Ok(dst_meta) = dst.symlink_metadata()
+        && !dst_meta.file_type().is_symlink()
+        && dst_meta.mode() & 0o200 == 0
+    {
+        let mut perms = dst_meta.permissions();
+        perms.set_mode(dst_meta.mode() | 0o200);
+        if fs::set_permissions(dst, perms).is_ok() {
+            added_write = true;
         }
     }
 
-    if let Ok(dst_attrs) = xattr::list(dst) {
-        for name in dst_attrs {
-            if !src_attrs.contains(&name) {
-                if let Err(e) = xattr::remove(dst, &name) {
-                    warn!("Failed to remove xattr {name:?} from {dst:?}: {e}");
-                }
-            }
+    for (name, val) in to_set {
+        if let Err(e) = xattr::set(dst, name, val) {
+            warn!("Failed to set xattr {name:?} on {dst:?}: {e}");
+        }
+    }
+
+    for name in to_remove {
+        if let Err(e) = xattr::remove(dst, name) {
+            warn!("Failed to remove xattr {name:?} from {dst:?}: {e}");
+        }
+    }
+
+    if added_write
+        && let Ok(dst_meta) = dst.symlink_metadata()
+    {
+        let mut perms = dst_meta.permissions();
+        perms.set_mode(dst_meta.mode() & !0o200);
+        if let Err(e) = fs::set_permissions(dst, perms) {
+            warn!("Failed to restore permissions after xattr sync on {dst:?}: {e}");
         }
     }
 
