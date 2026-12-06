@@ -40,6 +40,7 @@ pub struct CopyHandle {
     pub outfd: File,
     pub metadata: Metadata,
     pub config: Arc<Config>,
+    finalised: bool,
 }
 
 impl CopyHandle {
@@ -51,6 +52,10 @@ impl CopyHandle {
             let backup = get_backup_path(to)?;
             info!("Backup: Rename {to:?} to {backup:?}");
             fs::rename(to, backup)?;
+        } else if config.sync && to.symlink_metadata().is_ok() {
+            // Unlink before recreating so read-only targets, stale xattrs/ACLs,
+            // and unrelated hardlinks in dst are never mutated in-place.
+            fs::remove_file(to)?;
         }
 
         let outfd = File::create(to)?;
@@ -61,6 +66,7 @@ impl CopyHandle {
             outfd,
             metadata,
             config: config.clone(),
+            finalised: false,
         };
 
         Ok(handle)
@@ -129,15 +135,23 @@ impl CopyHandle {
         Ok(total)
     }
 
+    /// Finalise metadata and fsync explicitly so callers can propagate errors.
+    pub fn finalise(&mut self) -> Result<()> {
+        self.finalised = true;
+        self.finalise_copy()
+    }
+
     fn finalise_copy(&self) -> Result<()> {
+        // Apply ownership before permissions: on POSIX/Linux, fchown() clears
+        // SUID/SGID bits and security.capability xattrs.
+        if self.config.ownership && copy_owner(&self.infd, &self.outfd).is_err() {
+            warn!("Failed to copy file ownership: {:?}", self.infd);
+        }
         if !self.config.no_perms {
             copy_permissions(&self.infd, &self.outfd)?;
         }
         if !self.config.no_timestamps {
             copy_timestamps(&self.infd, &self.outfd)?;
-        }
-        if self.config.ownership && copy_owner(&self.infd, &self.outfd).is_err() {
-            warn!("Failed to copy file ownership: {:?}", self.infd);
         }
         if self.config.fsync {
             debug!("Syncing file {:?}", self.outfd);
@@ -149,8 +163,9 @@ impl CopyHandle {
 
 impl Drop for CopyHandle {
     fn drop(&mut self) {
-        // FIXME: Should we check for panicking() here?
-        if let Err(e) = self.finalise_copy() {
+        if !self.finalised
+            && let Err(e) = self.finalise_copy()
+        {
             error!("Error during finalising copy operation {:?} -> {:?}: {}", self.infd, self.outfd, e);
         }
     }
@@ -451,8 +466,9 @@ pub fn sync_walker(
                                 }
                                 debug!("Sync: copy (hard-link first) {from:?} -> {target:?}");
                                 stats.send(StatusUpdate::Size(meta.len()))?;
-                                let hdl = CopyHandle::new(&from, &target, config)?;
+                                let mut hdl = CopyHandle::new(&from, &target, config)?;
                                 hdl.copy_file(&stats)?;
+                                hdl.finalise()?;
                             }
                         } else {
                             if !config.dry_run && config.copy_xattrs {

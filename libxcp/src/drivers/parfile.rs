@@ -124,8 +124,11 @@ fn copy_worker(work: cbc::Receiver<Operation>, config: &Arc<Config>, updates: Ar
                 // copy_file() sends back its own updates, but we should
                 // send back any errors as they may have occurred
                 // before the copy started..
-                let r = CopyHandle::new(&from, &to, config)
-                    .and_then(|hdl| hdl.copy_file(&updates));
+                let r = CopyHandle::new(&from, &to, config).and_then(|mut hdl| {
+                    let copied = hdl.copy_file(&updates)?;
+                    hdl.finalise()?;
+                    Ok(copied)
+                });
                 if let Err(e) = r {
                     updates.send(StatusUpdate::Error(XcpError::CopyError(e.to_string())))?;
                     error!("Error copying: {from:?} -> {to:?}; aborting.");
