@@ -245,7 +245,8 @@ pub fn copy_node(src: &Path, dest: &Path) -> Result<()> {
     let dev = meta.rdev();
 
     mknodat(CWD, dest, ftype, mode, dev)?;
-    std::fs::set_permissions(dest, meta.permissions())?;
+    let dst_meta = dest.symlink_metadata()?;
+    std::fs::set_permissions(dest, crate::common::effective_permissions(&meta, &dst_meta))?;
     Ok(())
 }
 

@@ -51,6 +51,40 @@ fn copy_xattr(infd: &File, outfd: &File) -> Result<()> {
     Ok(())
 }
 
+/// Mask `S_ISUID` (`0o4000`) when owner UID differs and `S_ISGID` (`0o2000`)
+/// when group GID differs, preserving sticky (`0o1000`) and rwx (`0o777`) bits.
+#[must_use]
+pub fn mask_special_mode_bits(
+    mode: u32,
+    src_uid: u32,
+    src_gid: u32,
+    dst_uid: u32,
+    dst_gid: u32,
+) -> u32 {
+    let mut out = mode;
+    if src_uid != dst_uid {
+        out &= !0o4000;
+    }
+    if src_gid != dst_gid {
+        out &= !0o2000;
+    }
+    out
+}
+
+/// Compute destination permissions from `src_meta` and `dst_meta`, stripping
+/// SUID/SGID bits if the effective owner/group of `dst` differs from `src`.
+#[must_use]
+pub fn effective_permissions(src_meta: &Metadata, dst_meta: &Metadata) -> fs::Permissions {
+    let mode = mask_special_mode_bits(
+        src_meta.mode(),
+        src_meta.uid(),
+        src_meta.gid(),
+        dst_meta.uid(),
+        dst_meta.gid(),
+    );
+    fs::Permissions::from_mode(mode)
+}
+
 /// Copy file permissions. Will also copy
 /// [xattr](https://man7.org/linux/man-pages/man7/xattr.7.html)'s if
 /// possible.
@@ -66,9 +100,10 @@ pub fn copy_permissions(infd: &File, outfd: &File) -> Result<()> {
     // FIXME: ACLs, selinux, etc.
 
     let inmeta = infd.metadata()?;
+    let outmeta = outfd.metadata()?;
 
     debug!("Performing permissions copy");
-    outfd.set_permissions(inmeta.permissions())?;
+    outfd.set_permissions(effective_permissions(&inmeta, &outmeta))?;
 
     Ok(())
 }
@@ -520,5 +555,17 @@ mod tests {
         assert_eq!(len, to.metadata()?.len() as usize);
 
         Ok(())
+    }
+
+    #[test]
+    fn test_mask_special_mode_bits() {
+        // Same uid & gid: preserve SUID, SGID, and sticky bits.
+        assert_eq!(mask_special_mode_bits(0o7755, 1000, 1000, 1000, 1000), 0o7755);
+        // Different uid: strip SUID (0o4000), keep SGID and sticky.
+        assert_eq!(mask_special_mode_bits(0o7755, 1000, 1000, 0, 1000), 0o3755);
+        // Different gid: strip SGID (0o2000), keep SUID and sticky.
+        assert_eq!(mask_special_mode_bits(0o7755, 1000, 1000, 1000, 0), 0o5755);
+        // Both uid & gid differ: strip SUID and SGID, keep sticky (0o1000).
+        assert_eq!(mask_special_mode_bits(0o7755, 1000, 1000, 0, 0), 0o1755);
     }
 }
