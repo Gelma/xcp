@@ -25,8 +25,8 @@ use std::sync::Arc;
 use crossbeam_channel as cbc;
 use libfs::{
     allocate_file, copy_file_bytes, copy_node, copy_owner, copy_permissions,
-    copy_timestamps, copy_timestamps_path, next_sparse_segments, probably_sparse,
-    reflink, sync, sync_xattrs, xattrs_differ, FileType,
+    copy_timestamps, copy_timestamps_path, effective_permissions, mask_special_mode_bits,
+    next_sparse_segments, probably_sparse, reflink, sync, sync_xattrs, xattrs_differ, FileType,
 };
 use log::{debug, error, info, warn};
 use walkdir::WalkDir;
@@ -378,7 +378,8 @@ pub fn copy_special_file(from: &Path, to: &Path, config: &Config) -> Result<()> 
             warn!("Failed to sync xattrs for special file {to:?}: {e}");
         }
         if !config.no_perms {
-            fs::set_permissions(to, src_meta.permissions())?;
+            let dst_meta = to.symlink_metadata()?;
+            fs::set_permissions(to, effective_permissions(&src_meta, &dst_meta))?;
         }
         if !config.no_timestamps {
             copy_timestamps_path(&src_meta, to)?;
@@ -403,6 +404,27 @@ fn needs_content_copy(src: &Metadata, dst: &Metadata, config: &Config) -> bool {
     false
 }
 
+/// Expected destination mode bits given `src_meta`, `dst_meta`, and `ownership`.
+fn expected_dest_mode(src_meta: &Metadata, dst_meta: &Metadata, ownership: bool) -> u32 {
+    let expected_uid = if ownership {
+        src_meta.uid()
+    } else {
+        dst_meta.uid()
+    };
+    let expected_gid = if ownership {
+        src_meta.gid()
+    } else {
+        dst_meta.gid()
+    };
+    mask_special_mode_bits(
+        src_meta.mode(),
+        src_meta.uid(),
+        src_meta.gid(),
+        expected_uid,
+        expected_gid,
+    )
+}
+
 /// Synchronise metadata (ownership, xattrs, permissions, timestamps) in-place
 /// for an entry whose content/type already matches. Applies changes in strict
 /// POSIX order: `lchown` -> `sync_xattrs` -> `set_permissions` -> `utimensat`.
@@ -418,9 +440,13 @@ fn sync_entry_metadata(
     let need_owner = config.ownership
         && (src_meta.uid() != dst_meta.uid() || src_meta.gid() != dst_meta.gid());
     let need_xattrs = !is_symlink && config.copy_xattrs && xattrs_differ(from, target);
+    let expected_mode = expected_dest_mode(src_meta, dst_meta, config.ownership);
+    // Re-apply permissions whenever ownership or xattrs change: on Linux,
+    // lchown(2) clears SUID/SGID bits and POSIX ACL xattr updates can modify
+    // group permission bits in st_mode.
     let need_perms = !is_symlink
         && !config.no_perms
-        && ((src_meta.mode() & 0o7777) != (dst_meta.mode() & 0o7777)
+        && ((expected_mode & 0o7777) != (dst_meta.mode() & 0o7777)
             || need_owner
             || need_xattrs);
     let need_times = !config.no_timestamps
@@ -452,7 +478,9 @@ fn sync_entry_metadata(
         warn!("Failed to sync xattrs for {from:?}: {e}");
     }
     if need_perms {
-        fs::set_permissions(target, src_meta.permissions())?;
+        // Re-read metadata so effective_permissions sees the actual post-lchown owner.
+        let cur_meta = target.symlink_metadata()?;
+        fs::set_permissions(target, effective_permissions(src_meta, &cur_meta))?;
     }
     if need_times {
         copy_timestamps_path(src_meta, target)?;
@@ -623,7 +651,6 @@ pub fn sync_walker(
                                     (false, copy, Some(dst_meta))
                                 }
                             };
-                        hardlink_map.insert(key, (target.clone(), should_copy));
                         if should_copy {
                             if config.dry_run {
                                 stats.send(StatusUpdate::Notice(format!(
@@ -647,10 +674,14 @@ pub fn sync_walker(
                                 hdl.copy_file(&stats)?;
                                 hdl.finalise()?;
                             }
+                            // Insert after copy succeeds (or dry-run notice is emitted)
+                            // so subsequent links never point to a missing target.
+                            hardlink_map.insert(key, (target.clone(), true));
                         } else if let Some(dst_meta) = existing_meta {
                             sync_entry_metadata(
                                 &from, &target, &meta, &dst_meta, false, config, &stats,
                             )?;
+                            hardlink_map.insert(key, (target.clone(), false));
                         }
                     }
                 } else {
@@ -782,6 +813,11 @@ pub fn sync_walker(
 /// copy workers have finished so backup/copy operations do not race with scans.
 /// Identifies subtree roots — paths whose parent is not also being deleted —
 /// and removes each root in parallel across `config.num_workers()` threads.
+///
+/// Because `source_relpaths` is populated during `sync_walker` after applying
+/// `--gitignore` filtering, source entries excluded by `.gitignore` are absent
+/// from `source_relpaths` and any matching destination entries are deleted as
+/// well (matching `rsync --delete-excluded` semantics).
 pub fn delete_stale(
     dest: &Path,
     source_relpaths: &HashSet<PathBuf>,
@@ -937,8 +973,9 @@ pub fn sync_dir_metadata(source: &Path, dest: &Path, config: &Config) -> Result<
         let need_owner = config.ownership
             && (meta.uid() != dst_meta.uid() || meta.gid() != dst_meta.gid());
         let need_xattrs = config.copy_xattrs && xattrs_differ(&epath, &target);
+        let expected_mode = expected_dest_mode(&meta, &dst_meta, config.ownership);
         let need_perms = !config.no_perms
-            && ((meta.mode() & 0o7777) != (dst_meta.mode() & 0o7777)
+            && ((expected_mode & 0o7777) != (dst_meta.mode() & 0o7777)
                 || need_owner
                 || need_xattrs);
         let need_times = !config.no_timestamps
@@ -958,7 +995,8 @@ pub fn sync_dir_metadata(source: &Path, dest: &Path, config: &Config) -> Result<
             warn!("Failed to sync xattrs for directory {target:?}: {e}");
         }
         if need_perms
-            && let Err(e) = fs::set_permissions(&target, meta.permissions())
+            && let Ok(cur_meta) = target.symlink_metadata()
+            && let Err(e) = fs::set_permissions(&target, effective_permissions(&meta, &cur_meta))
         {
             warn!("Failed to sync permissions for directory {target:?}: {e}");
         }
