@@ -49,3 +49,7 @@
 4. **Directory Post-Pass (`sync_dir_metadata`)**:
    - Runs last in `contents_first(true)` (deepest-first) order.
    - Applies `lchown` -> `sync_xattrs` -> `set_permissions` -> `copy_timestamps_path` directly by path (`utimensat` with `SYMLINK_NOFOLLOW`), avoiding `File::open()` so directories without read/write bits (`0555`, `0111`, `0000`) are finalised accurately.
+
+## Security Safeguards
+
+- **SUID/SGID Ownership Protection**: `mask_special_mode_bits()` and `effective_permissions()` in `libfs/src/common.rs` clear `S_ISUID` (`0o4000`) when effective destination `uid != src_uid` and `S_ISGID` (`0o2000`) when `gid != src_gid` (applied in `copy_permissions`, `copy_node`, `copy_special_file`, `sync_entry_metadata`, and `sync_dir_metadata`). This prevents creating SUID/SGID root-owned binaries when copying untrusted directories as `root` without `--ownership` or when `chown`/`lchown` fails.

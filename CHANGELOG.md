@@ -11,7 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - *(xcp)* `--sync` now correctly overwrites read-only destination files (e.g. `0444`) and replaces entries cleanly (unlinking existing targets before `File::create`) without mutating unrelated hard links or leaving stale xattrs/ACLs.
 - *(xcp)* `--sync` now correctly handles type conflicts (including FIFOs/sockets vs regular files, directories, and symlinks) and removes read-only stale directories (`0555`).
-- *(xcp)* `--sync` metadata-only changes (permissions, atime, ownership, xattrs/ACLs, or flag changes like adding `--xattrs`/`--ownership`) are now applied in-place without re-copying file contents; `CopyHandle` now applies ownership before permissions so SUID/SGID bits are preserved.
+- *(xcp)* `--sync` metadata-only changes (permissions, atime, ownership, xattrs/ACLs, or flag changes like adding `--xattrs`/`--ownership`) are now applied in-place without re-copying file contents; `CopyHandle` now applies ownership before permissions so SUID/SGID bits are preserved when ownership matches.
+- *(libfs/xcp)* SUID (`0o4000`) and SGID (`0o2000`) bits are now stripped automatically whenever the effective destination UID/GID differs from the source (e.g. running as `root` without `--ownership`, or when `chown` fails).
 - *(xcp)* `--sync --dry-run` no longer creates the destination directory or deletes conflicting destination entries, and disables the visual progress bar.
 - *(xcp)* `--sync` now works with `--driver parblock` as well as `parfile`, and `--sync-full --no-clobber`, nested source/dest paths, and symlink sources (without `-L`) are properly rejected.
 - *(libfs)* `copy_node()` now uses `meta.rdev()` (instead of `meta.dev()`) and sets explicit permissions after `mknodat` so special files are not masked by `umask`. `copy_xattr()` warns and continues per attribute instead of aborting remaining xattrs/ACLs.

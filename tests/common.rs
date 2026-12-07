@@ -2629,3 +2629,42 @@ fn sync_xattrs_removes_stale_xattr_on_recopy() {
     assert!(file_contains(&dst.join("f.txt"), "updated_payload").unwrap());
     assert_eq!(xattr::get(dst.join("f.txt"), "user.stale").unwrap(), None);
 }
+
+#[test]
+#[cfg_attr(not(feature = "test_run_root"), ignore = "Not root, skipping")]
+fn sync_strips_suid_without_ownership_and_preserves_with_ownership() {
+    if rustix::process::geteuid() != rustix::process::Uid::ROOT {
+        panic!("Process is not root");
+    }
+    let dir = tempdir_rel().unwrap();
+    let src = dir.path().join("src");
+    let dst_no_own = dir.path().join("dst_no_own");
+    let dst_own = dir.path().join("dst_own");
+    create_dir_all(&src).unwrap();
+
+    let src_file = src.join("suid.bin");
+    create_file(&src_file, "binary").unwrap();
+    // Apply chown before chmod so the kernel does not strip SUID on src itself.
+    chown(&src_file, Some(1), Some(1)).unwrap();
+    set_permissions(&src_file, Permissions::from_mode(0o4755)).unwrap();
+
+    // Sync without --ownership: dst file is owned by root (0:0), so SUID must be stripped.
+    let out = run(&["--sync", src.to_str().unwrap(), dst_no_own.to_str().unwrap()]).unwrap();
+    assert!(out.status.success());
+    let m_no_own = dst_no_own.join("suid.bin").metadata().unwrap();
+    assert_eq!(m_no_own.uid(), 0);
+    assert_eq!(m_no_own.gid(), 0);
+    assert_eq!(m_no_own.permissions().mode() & 0o7777, 0o0755);
+
+    // Sync with --ownership: dst file keeps uid/gid 1:1, so SUID is preserved.
+    let out = run(&[
+        "--sync", "--ownership",
+        src.to_str().unwrap(),
+        dst_own.to_str().unwrap(),
+    ]).unwrap();
+    assert!(out.status.success());
+    let m_own = dst_own.join("suid.bin").metadata().unwrap();
+    assert_eq!(m_own.uid(), 1);
+    assert_eq!(m_own.gid(), 1);
+    assert_eq!(m_own.permissions().mode() & 0o7777, 0o4755);
+}
