@@ -1,3 +1,10 @@
+# What't this?
+
+* Patched [XCP](https://github.com/tarka/xcp) to add `mirrordir-style` dir clone
+* Made by IA. Used daily by me. So, well tested!
+* Add parallel deletion of files
+* Add --sync flag to mimic "rsync -avPHhAX --del source/ destination/"
+
 # xcp: An extended cp
 
 `xcp` is a (partial) clone of the Unix `cp` command. It is not intended as a
