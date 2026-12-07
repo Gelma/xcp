@@ -1,4 +1,4 @@
-# What't this?
+# What's this?
 
 * Patched [XCP](https://github.com/tarka/xcp) to add `mirrordir-style` dir clone
 * Made by IA. Used daily by me. So, well tested!
