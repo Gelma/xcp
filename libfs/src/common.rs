@@ -121,6 +121,53 @@ pub fn copy_timestamps(infd: &File, outfd: &File) -> Result<()> {
     Ok(())
 }
 
+/// Timestamp comparison granularity for `--sync` metadata checks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TimestampGranularity {
+    /// Sub-second (nanosecond) precision (ext4, btrfs, xfs, tmpfs, zfs, etc.).
+    Nanosecond,
+    /// Whole-second precision (exFAT, HFS/HFS+, ISO9660, SquashFS, ReiserFS, etc.).
+    Second,
+    /// 2-second precision (FAT12/16/32 / vfat).
+    TwoSeconds,
+}
+
+impl TimestampGranularity {
+    /// Return the coarser of two granularities so comparisons never spuriously
+    /// fail when either source or destination uses coarse timestamps.
+    #[must_use]
+    pub fn coarsest(self, other: Self) -> Self {
+        use TimestampGranularity::*;
+        match (self, other) {
+            (TwoSeconds, _) | (_, TwoSeconds) => TwoSeconds,
+            (Second, _) | (_, Second) => Second,
+            (Nanosecond, Nanosecond) => Nanosecond,
+        }
+    }
+
+    /// Compare two `(sec, nsec)` timestamps according to this granularity.
+    #[must_use]
+    pub fn equal(self, a_sec: i64, a_nsec: i64, b_sec: i64, b_nsec: i64) -> bool {
+        match self {
+            TimestampGranularity::Nanosecond => a_sec == b_sec && a_nsec == b_nsec,
+            TimestampGranularity::Second => a_sec == b_sec,
+            TimestampGranularity::TwoSeconds => (a_sec - b_sec).abs() <= 1,
+        }
+    }
+}
+
+/// Find the deepest existing ancestor of `path` (or `path` itself if it exists).
+pub(crate) fn existing_ancestor(path: &Path) -> &Path {
+    let mut cur = path;
+    while !cur.exists() {
+        match cur.parent() {
+            Some(p) if !p.as_os_str().is_empty() => cur = p,
+            _ => break,
+        }
+    }
+    cur
+}
+
 /// Copy file timestamps using path-based `utimensat` with `SYMLINK_NOFOLLOW`.
 /// Works on directories without read permission (e.g. `0000`/`0111`), symlinks,
 /// and special files.
@@ -567,5 +614,25 @@ mod tests {
         assert_eq!(mask_special_mode_bits(0o7755, 1000, 1000, 1000, 0), 0o5755);
         // Both uid & gid differ: strip SUID and SGID, keep sticky (0o1000).
         assert_eq!(mask_special_mode_bits(0o7755, 1000, 1000, 0, 0), 0o1755);
+    }
+
+    #[test]
+    fn test_timestamp_granularity() {
+        use TimestampGranularity::*;
+        assert_eq!(Nanosecond.coarsest(Nanosecond), Nanosecond);
+        assert_eq!(Nanosecond.coarsest(Second), Second);
+        assert_eq!(Second.coarsest(Nanosecond), Second);
+        assert_eq!(Second.coarsest(TwoSeconds), TwoSeconds);
+        assert_eq!(TwoSeconds.coarsest(Nanosecond), TwoSeconds);
+
+        assert!(Nanosecond.equal(100, 500, 100, 500));
+        assert!(!Nanosecond.equal(100, 500, 100, 501));
+
+        assert!(Second.equal(100, 500, 100, 0));
+        assert!(!Second.equal(100, 0, 101, 0));
+
+        assert!(TwoSeconds.equal(100, 999, 101, 0));
+        assert!(TwoSeconds.equal(101, 0, 100, 999));
+        assert!(!TwoSeconds.equal(100, 0, 102, 0));
     }
 }

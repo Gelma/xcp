@@ -25,7 +25,7 @@ use rustix::{fs::{copy_file_range, seek, mknodat, FileType, Mode, RawMode, SeekF
 
 use crate::Extent;
 use crate::errors::Result;
-use crate::common::{copy_bytes_uspace, copy_range_uspace};
+use crate::common::{copy_bytes_uspace, copy_range_uspace, existing_ancestor, TimestampGranularity};
 
 // Wrapper for copy_file_range(2) that checks for non-fatal errors due
 // to limitations of the syscall.
@@ -246,6 +246,35 @@ pub fn copy_node(src: &Path, dest: &Path) -> Result<()> {
 
     mknodat(CWD, dest, ftype, mode, dev)?;
     Ok(())
+}
+
+/// Detect the timestamp granularity of the filesystem containing `path`
+/// (walking up to the deepest existing ancestor when `path` does not yet exist).
+pub fn fs_timestamp_granularity(path: &Path) -> TimestampGranularity {
+    let target = existing_ancestor(path);
+    let Ok(st) = rustix::fs::statfs(target) else {
+        return TimestampGranularity::Nanosecond;
+    };
+    // Magic constants from Linux <uapi/linux/magic.h>.
+    match st.f_type as u64 {
+        0x4d44 => TimestampGranularity::TwoSeconds, // MSDOS_SUPER_MAGIC (FAT/vfat)
+        0x2011_bab0 // EXFAT_SUPER_MAGIC
+        | 0x9660    // ISOFS_SUPER_MAGIC
+        | 0x7371_7368 // SQUASHFS_MAGIC
+        | 0x4244    // HFS_SUPER_MAGIC
+        | 0x482b    // HFSPLUS_SUPER_MAGIC
+        | 0x5265_4973 // REISERFS_SUPER_MAGIC
+        | 0x72b6    // JFFS2_SUPER_MAGIC
+        | 0x28cd_3d45 // CRAMFS_MAGIC
+        | 0x137f    // MINIX_SUPER_MAGIC
+        | 0x138f    // MINIX_SUPER_MAGIC2
+        | 0x2468    // MINIX2_SUPER_MAGIC
+        | 0x2478    // MINIX2_SUPER_MAGIC2
+        | 0x4d5a    // MINIX3_SUPER_MAGIC
+        | 0x0001_1954 // UFS_MAGIC
+        => TimestampGranularity::Second,
+        _ => TimestampGranularity::Nanosecond,
+    }
 }
 
 /// Reflink a file. This will reuse the underlying data on disk for

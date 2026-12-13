@@ -20,7 +20,7 @@ use std::path::Path;
 use log::warn;
 
 use crate::Extent;
-use crate::common::{copy_bytes_uspace, copy_range_uspace};
+use crate::common::{copy_bytes_uspace, copy_range_uspace, TimestampGranularity};
 use crate::errors::{Result, Error};
 
 pub fn copy_file_bytes(infd: &File, outfd: &File, bytes: u64) -> Result<usize> {
@@ -57,6 +57,10 @@ pub fn copy_node(src: &Path, _dest: &Path) -> Result<()> {
     // FreeBSD `cp` just warns about this, so do the same here.
     warn!("Socket copy not supported by this OS: {}", src.to_string_lossy());
     Ok(())
+}
+
+pub fn fs_timestamp_granularity(_path: &Path) -> TimestampGranularity {
+    TimestampGranularity::Nanosecond
 }
 
 pub fn reflink(_infd: &File, _outfd: &File) -> Result<bool> {

@@ -36,6 +36,7 @@ pub use backend::{
     copy_file_offset,
     copy_node,
     copy_sparse,
+    fs_timestamp_granularity,
     probably_sparse,
     next_sparse_segments,
     map_extents,
@@ -56,6 +57,7 @@ pub use common::{
     sync,
     sync_xattrs,
     xattrs_differ,
+    TimestampGranularity,
 };
 pub use errors::Error;
 
