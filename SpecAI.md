@@ -13,11 +13,11 @@
 - `libxcp/` (copy engine):
   - `config.rs`: `Config` struct (`workers`, `block_size`, `sync`, `preserve_hardlinks`, `copy_special`, `copy_xattrs`, `dry_run`, `checksum`, `checksum_workers`, etc.).
   - `drivers/`: `CopyDriver` trait with `parfile` (file-parallel, default) and `parblock` (block-parallel, feature `parblock`). Both drivers support `--sync`.
-  - `operations.rs`: `CopyHandle`, `tree_walker`, `sync_walker`, `SyncPlan`, `apply_hardlinks`, `parallel_checksum`, `compute_blake3`, `delete_stale`, `parallel_delete`, `sync_dir_metadata`, `copy_special_file`, `remove_dir_all_writable`.
+  - `operations.rs`: `CopyHandle`, `tree_walker`, `sync_walker`, `SyncPlan`, `apply_hardlinks`, `restore_widened_dirs`, `parallel_checksum`, `compute_blake3`, `delete_stale`, `parallel_delete`, `sync_dir_metadata`, `copy_special_file`, `remove_dir_all_writable`.
   - `feedback.rs`: `StatusUpdate::{Copied, Size, Error, Notice}` and `ChannelUpdater` / `NoopUpdater`.
 - `libfs/` (low-level filesystem primitives):
-  - `common.rs`: `copy_xattr`, `copy_permissions`, `copy_timestamps`, `copy_timestamps_path` (`utimensat` with `AtFlags::SYMLINK_NOFOLLOW`), `copy_owner`, `xattrs_differ`, `sync_xattrs`, `sync`.
-  - `linux.rs`: `copy_file_bytes`, `copy_file_offset`, `probably_sparse`, `map_extents`, `copy_sparse`, `copy_node` (uses `meta.rdev()` and sets explicit permissions), `reflink`.
+  - `common.rs`: `copy_xattr`, `copy_permissions`, `copy_timestamps`, `copy_timestamps_path` (`utimensat` with `AtFlags::SYMLINK_NOFOLLOW`), `copy_owner`, `xattrs_differ`, `sync_xattrs`, `sync`, `TimestampGranularity`.
+  - `linux.rs`: `copy_file_bytes`, `copy_file_offset`, `probably_sparse`, `map_extents`, `copy_sparse`, `copy_node` (uses `meta.rdev()` and masks `mknodat` mode to `0o0777`), `fs_timestamp_granularity` (`statfs`-based detection for FAT/exFAT/ISO9660/SquashFS/HFS+/ReiserFS), `reflink`.
   - `fallback.rs`: non-Linux fallback stubs/userspace copy.
 - `tests/`: Integration tests (`common.rs`, `linux.rs`, `util.rs`).
 
@@ -33,14 +33,14 @@
 
 2. **Forward Walk (`sync_walker` -> `SyncPlan`)**:
    - Skips all writes/deletes when `config.dry_run` is `true` (never creates `dest`, never deletes conflicts).
-   - Directories: created if missing (or replaces blocking non-dir), and kept writable (`0o700` via `ensure_dir_writable`) while workers/deletion run. Final directory metadata is deferred to step 5.
+   - Directories: created if missing (or replaces blocking non-dir), and kept writable (`0o700` via `ensure_dir_writable`, recording original modes in `SyncPlan::widened_dirs`) while workers/deletion run. Final directory metadata is deferred to step 5 (and original modes are restored via `restore_widened_dirs` when `--no-perms` is active).
    - Regular files (and first occurrence of hard-linked files):
-     - `needs_content_copy()` compares size and (unless `--no-timestamps`) `mtime` at nanosecond precision.
+     - `needs_content_copy()` compares size and (unless `--no-timestamps` or `--checksum` is set) `mtime` using `TimestampGranularity::coarsest(fs_timestamp_granularity(source), fs_timestamp_granularity(dest))` (nanosecond on ext4/btrfs/xfs/tmpfs, 1-second on exFAT/ISO9660/SquashFS/HFS+/ReiserFS, 2-second on FAT/vfat).
+     - In `--checksum` mode (matching `rsync -c`), all same-size files are deferred to `parallel_checksum()` regardless of `mtime`; matching hashes update `mtime` and other metadata in-place without re-copying data, while mismatched hashes queue `Operation::Copy` (or emit `"would copy (checksum differs)"` in `--dry-run`).
      - If content changed or target is missing/wrong type: conflicting dirs/non-files are removed, and `CopyHandle::new()` unlinks existing target files before `File::create()` (preventing `EACCES` on `0444`, stale xattrs/ACLs, and corruption of unrelated hard links). `CopyHandle::finalise()` applies metadata in strict POSIX order (`ownership` -> `permissions` or `copy_xattr` when `--no-perms --xattrs` -> `timestamps` -> `fsync`) and propagates errors in both `parfile` and `parblock` (via `BlockCopyHandle`).
-     - If content matches (`!needs_content_copy`): when `--checksum` is set, files are deferred to `parallel_checksum()` (BLAKE3, `min(--checksum-workers, candidates.len())` threads); mismatched hashes queue `Operation::Copy` (or emit `"would copy (checksum differs)"` in `--dry-run`), while matching hashes (or all matching files when `--checksum` is unset) run `sync_entry_metadata()` to update only changed metadata in-place (`lchown` -> `sync_xattrs` -> `set_permissions` -> `copy_timestamps_path`) without re-copying data.
    - Hard links (`--hardlinks`): first occurrence is queued/checksummed in parallel like any regular file (avoiding synchronous bottlenecks on files with external hard links); subsequent occurrences sharing `(dev, ino)` are recorded in `SyncPlan::hardlinks` and applied post-copy in step 3 (or reported as `"would hard link"` in `--dry-run` after `parallel_checksum` completes).
    - Symlinks: recreated if target changed (or wrong type), and `lchown` + `copy_timestamps_path` applied when unchanged or newly created.
-   - Special files (`--special`): skipped (and not recorded in `source_relpaths`) unless `--special` is set. When `--special` is set, matching special files (type + `rdev`) get in-place metadata sync; otherwise `copy_special_file()` creates the node (skipping metadata gracefully on non-Linux fallback when `to` is not created) and applies metadata respecting `--no-perms`.
+   - Special files (`--special`): skipped (and not recorded in `source_relpaths`) unless `--special` is set. When `--special` is set, matching special files (type + `rdev`) get in-place metadata sync; otherwise `copy_special_file()` creates the node (only removing a conflicting directory when `config.sync` is true, skipping metadata gracefully on non-Linux fallback when `to` is not created, and respecting `--no-perms`).
 
 3. **Deferred Hard Links (`apply_hardlinks`)**:
    - Runs after all copy workers join so every `first_dest` has its final inode.
