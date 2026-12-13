@@ -11,9 +11,9 @@
   - `options.rs`: `clap` `Opts` parser and `From<&Opts> for Config`.
   - `progress.rs`: `indicatif`-backed `VisualBar` and `NoopBar` (disabled when `--no-progress` or `--dry-run` is active).
 - `libxcp/` (copy engine):
-  - `config.rs`: `Config` struct (`workers`, `block_size`, `sync`, `preserve_hardlinks`, `copy_special`, `copy_xattrs`, `dry_run`, etc.).
+  - `config.rs`: `Config` struct (`workers`, `block_size`, `sync`, `preserve_hardlinks`, `copy_special`, `copy_xattrs`, `dry_run`, `checksum`, `checksum_workers`, etc.).
   - `drivers/`: `CopyDriver` trait with `parfile` (file-parallel, default) and `parblock` (block-parallel, feature `parblock`). Both drivers support `--sync`.
-  - `operations.rs`: `CopyHandle`, `tree_walker`, `sync_walker`, `delete_stale`, `parallel_delete`, `sync_dir_metadata`, `copy_special_file`, `remove_dir_all_writable`.
+  - `operations.rs`: `CopyHandle`, `tree_walker`, `sync_walker`, `parallel_checksum`, `compute_blake3`, `delete_stale`, `parallel_delete`, `sync_dir_metadata`, `copy_special_file`, `remove_dir_all_writable`.
   - `feedback.rs`: `StatusUpdate::{Copied, Size, Error, Notice}` and `ChannelUpdater` / `NoopUpdater`.
 - `libfs/` (low-level filesystem primitives):
   - `common.rs`: `copy_xattr`, `copy_permissions`, `copy_timestamps`, `copy_timestamps_path` (`utimensat` with `AtFlags::SYMLINK_NOFOLLOW`), `copy_owner`, `xattrs_differ`, `sync_xattrs`, `sync`.
@@ -27,7 +27,7 @@
 
 1. **CLI Validation (`src/main.rs`)**:
    - Rejects `--sync`/`--sync-full` combined with `--no-clobber`.
-   - Requires `--hardlinks`, `--xattrs`, `--dry-run` to be paired with `--sync` or `--sync-full`.
+   - Requires `--hardlinks`, `--xattrs`, `--dry-run`, `--checksum` to be paired with `--sync` or `--sync-full`.
    - Requires exactly one source directory (uses `metadata()` if `--dereference`, `symlink_metadata()` otherwise).
    - Rejects non-directory destinations (including broken symlinks) and same/nested paths (`resolve_path` canonicalizes deepest existing ancestor).
 
@@ -37,8 +37,8 @@
    - Regular files:
      - `needs_content_copy()` compares size and (unless `--no-timestamps`) `mtime` at nanosecond precision.
      - If content changed or target is missing/wrong type: conflicting dirs/non-files are removed, and `CopyHandle::new()` unlinks existing target files before `File::create()` (preventing `EACCES` on `0444`, stale xattrs/ACLs, and corruption of unrelated hard links). `CopyHandle::finalise()` applies metadata in strict POSIX order (`ownership` -> `permissions` -> `timestamps` -> `fsync`) and propagates errors.
-     - If content matches (`!needs_content_copy`): `sync_entry_metadata()` updates only changed metadata in-place (`lchown` -> `sync_xattrs` -> `set_permissions` -> `copy_timestamps_path`) without re-copying data.
-   - Hard links (`--hardlinks`): first occurrence is copied (or metadata-synced) synchronously in `sync_walker`; subsequent occurrences sharing `(dev, ino)` are linked with `fs::hard_link()`, resolving any type conflicts or unlinked duplicates without re-copying data.
+     - If content matches (`!needs_content_copy`): when `--checksum` is set, regular files are deferred to `parallel_checksum()` (BLAKE3, `--checksum-workers` threads defaulting to `num_cpus`); mismatched hashes queue `Operation::Copy` (or emit `"would copy (checksum differs)"` in `--dry-run`), while matching hashes (or all matching files when `--checksum` is unset) run `sync_entry_metadata()` to update only changed metadata in-place (`lchown` -> `sync_xattrs` -> `set_permissions` -> `copy_timestamps_path`) without re-copying data.
+   - Hard links (`--hardlinks`): first occurrence is copied (or metadata-synced, with inline BLAKE3 check when `--checksum` is set) synchronously in `sync_walker`; subsequent occurrences sharing `(dev, ino)` are linked with `fs::hard_link()`, resolving any type conflicts or unlinked duplicates without re-copying data.
    - Symlinks: recreated if target changed (or wrong type), and `lchown` + `copy_timestamps_path` applied when unchanged or newly created.
    - Special files (`--special`): skipped (and not recorded in `source_relpaths`) unless `--special` is set. When `--special` is set, matching special files (type + `rdev`) get in-place metadata sync; otherwise `copy_special_file()` creates the node and applies metadata.
 
