@@ -3054,3 +3054,96 @@ fn sync_no_perms_with_xattrs_copies_xattrs_on_new_file() {
         "xattrs must be copied on new files when --xattrs is set even with --no-perms"
     );
 }
+
+/// Normal (non-sync) copy of a special file over an existing directory must fail
+/// and preserve the directory and its contents.
+#[test]
+fn copy_special_over_dir_fails_without_sync() {
+    let dir = tempdir_rel().unwrap();
+    let fifo = dir.path().join("myfifo");
+    let dst_parent = dir.path().join("dst");
+    let conflict_dir = dst_parent.join("myfifo");
+    create_dir_all(&conflict_dir).unwrap();
+    create_file(&conflict_dir.join("precious.txt"), "keep me").unwrap();
+
+    let status = std::process::Command::new("mkfifo").arg(&fifo).status().unwrap();
+    assert!(status.success(), "mkfifo failed");
+
+    let out = run(&[fifo.to_str().unwrap(), dst_parent.to_str().unwrap()]).unwrap();
+    assert!(!out.status.success(), "copying a FIFO over a directory without --sync must fail");
+    assert!(
+        file_contains(&conflict_dir.join("precious.txt"), "keep me").unwrap(),
+        "existing directory contents must not be deleted"
+    );
+}
+
+/// --sync --no-perms must restore original modes of read-only directories that
+/// were temporarily widened to 0700 during the walk.
+#[test]
+fn sync_no_perms_restores_widened_readonly_dir() {
+    let dir = tempdir_rel().unwrap();
+    let src = dir.path().join("src");
+    let dst = dir.path().join("dst");
+    let src_ro = src.join("ro");
+    let dst_ro = dst.join("ro");
+    create_dir_all(&src_ro).unwrap();
+    create_dir_all(&dst_ro).unwrap();
+    create_file(&src_ro.join("a.txt"), "hello").unwrap();
+
+    fs::set_permissions(&dst_ro, Permissions::from_mode(0o500)).unwrap();
+
+    let out = run(&[
+        "--sync", "--no-perms", "--no-timestamps",
+        src.to_str().unwrap(),
+        dst.to_str().unwrap(),
+    ]).unwrap();
+    let mode_after = dst_ro.metadata().unwrap().mode() & 0o777;
+    // Make writable again so TempDir cleanup succeeds.
+    fs::set_permissions(&dst_ro, Permissions::from_mode(0o700)).unwrap();
+
+    assert!(out.status.success());
+    assert_eq!(
+        mode_after, 0o500,
+        "read-only dest dir must be restored to 0500 under --no-perms, not left at 0700"
+    );
+    assert!(file_contains(&dst_ro.join("a.txt"), "hello").unwrap());
+}
+
+/// --sync --checksum (like `rsync -c`): when size and content match but mtime
+/// differs, skip data re-copy (inode unchanged) and update mtime in-place.
+#[test]
+fn sync_checksum_skips_recopy_when_mtime_differs_but_content_matches() {
+    let dir = tempdir_rel().unwrap();
+    let src = dir.path().join("src");
+    let dst = dir.path().join("dst");
+    create_dir_all(&src).unwrap();
+    create_file(&src.join("f.txt"), "identical content").unwrap();
+
+    let out = run(&["--sync", src.to_str().unwrap(), dst.to_str().unwrap()]).unwrap();
+    assert!(out.status.success());
+
+    let dst_file = dst.join("f.txt");
+    let inode_before = dst_file.metadata().unwrap().ino();
+    let src_mtime = src.join("f.txt").metadata().unwrap().modified().unwrap();
+
+    // Change dst mtime without changing content.
+    let older = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+    File::open(&dst_file)
+        .unwrap()
+        .set_times(FileTimes::new().set_modified(older))
+        .unwrap();
+
+    let out = run(&["--sync", "--checksum", src.to_str().unwrap(), dst.to_str().unwrap()]).unwrap();
+    assert!(out.status.success());
+
+    let inode_after = dst_file.metadata().unwrap().ino();
+    let dst_mtime_after = dst_file.metadata().unwrap().modified().unwrap();
+    assert_eq!(
+        inode_before, inode_after,
+        "--checksum must not re-copy when content is identical despite different mtime"
+    );
+    assert_eq!(
+        dst_mtime_after, src_mtime,
+        "--checksum must update mtime in-place when content matches"
+    );
+}
