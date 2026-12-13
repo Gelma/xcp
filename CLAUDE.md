@@ -77,11 +77,13 @@ Implemented in `libxcp/src/operations.rs` as `sync_walker()`, `delete_stale()`, 
 
 | Flag | Config field | Effect |
 |---|---|---|
-| `--hardlinks` | `preserve_hardlinks` | Detect shared inodes in source; recreate hard-link groups in dest. First occurrence is copied synchronously (walker thread) so subsequent links can be created immediately. Type conflicts at dest (symlink/dir where a link is expected) are removed first. |
+| `--hardlinks` | `preserve_hardlinks` | Detect shared inodes in source; recreate hard-link groups in dest. First occurrence is copied (and checksummed if `--checksum` is set) in parallel by normal workers (`parfile`/`parblock`); subsequent links are applied in a post-copy `apply_hardlinks()` pass. Type conflicts at dest (symlink/dir where a link is expected) are removed first. |
 | `--special` | `copy_special` | Sync special files (char/block devices, sockets, FIFOs) with `rdev`, permissions, ownership, xattrs, and timestamps. Without this flag, special files are skipped in `--sync`. Also enables block-device copying in normal mode. |
 | `--xattrs` | `copy_xattrs` | Update extended attributes (incl. POSIX ACLs on Linux) for files and directories that are otherwise unchanged. `sync_xattrs()` in `libfs` handles path-based xattr diff/apply. |
 | `--sync-full` | (aggregate) | Implies `--sync --hardlinks --special --xattrs --ownership`. Handled in `Config::from(&Opts)`. |
-| `--dry-run` | `dry_run` | Print every planned action (`would copy`, `would update metadata`, `would delete`, `would create dir`, etc.) without modifying any files or directories. Actions are emitted as `StatusUpdate::Notice(String)` so the library stays I/O-free; the binary prints them and disables the progress bar. Requires `--sync` or `--sync-full`. |
+| `--dry-run` | `dry_run` | Print every planned action (`would copy`, `would copy (checksum differs)`, `would update metadata`, `would delete`, `would create dir`, etc.) without modifying any files or directories. Actions are emitted as `StatusUpdate::Notice(String)` so the library stays I/O-free; the binary prints them and disables the progress bar. Requires `--sync` or `--sync-full`. |
+| `--checksum` | `checksum` | Verify files whose size and mtime match using parallel BLAKE3 hashing; re-copy any file whose hash differs instead of skipping. Requires `--sync` or `--sync-full`. |
+| `--checksum-workers` | `checksum_workers` | Number of parallel worker threads for BLAKE3 hashing when `--checksum` is set (`0` = logical CPU count, capped to candidate count). Requires `--checksum`. |
 
 ## Feature Flags
 

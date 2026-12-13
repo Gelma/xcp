@@ -38,6 +38,14 @@ complete -c xcp -l block-size -d 'Block size for file operations' -x -a '(seq 1 
 complete -c xcp -l driver -d 'Parallelise at the file or at the block level' -x -a "$drivers"
 complete -c xcp -l reflink -d 'Whether and how to use reflinks' -x -a "$reflinks"
 complete -c xcp -l backup -d 'Whether to create backups of overwritten files' -x -a "$backup"
+complete -c xcp -l sync -d 'Sync destination directory to match source'
+complete -c xcp -l sync-full -d 'Full sync (--sync --hardlinks --special --xattrs --ownership)'
+complete -c xcp -l hardlinks -d 'Preserve hard links in sync mode'
+complete -c xcp -l special -d 'Copy special files (devices, sockets, FIFOs)'
+complete -c xcp -l xattrs -d 'Synchronise extended attributes and ACLs in sync mode'
+complete -c xcp -l dry-run -d 'Show planned sync actions without modifying files'
+complete -c xcp -l checksum -d 'Verify file content with BLAKE3 checksum in sync mode'
+complete -c xcp -l checksum-workers -d 'Parallel workers for checksum computation (0=auto)' -x -a '(seq 0 (getconf _NPROCESSORS_ONLN))'
 
 # docs: https://fishshell.com/docs/current/completions.html
 # path: /usr/share/fish/vendor_completions.d/xcp.fish

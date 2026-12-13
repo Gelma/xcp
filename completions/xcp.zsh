@@ -42,6 +42,14 @@ _xcp() {
     --no-timestamps'[Do not copy file timestamps]'
     --no-progress'[Disable progress bar]'
     --target-directory'[Copy into a subdirectory of the target]: :_files -/'
+    --sync'[Sync destination directory to match source]'
+    --sync-full'[Full sync (--sync --hardlinks --special --xattrs --ownership)]'
+    --hardlinks'[Preserve hard links in sync mode]'
+    --special'[Copy special files (devices, sockets, FIFOs)]'
+    --xattrs'[Synchronise extended attributes and ACLs in sync mode]'
+    --dry-run'[Show planned sync actions without modifying files]'
+    --checksum'[Verify file content with BLAKE3 checksum in sync mode]'
+    --checksum-workers'[Parallel workers for checksum computation (0=auto)]:workers:_values workers {0..$(getconf _NPROCESSORS_ONLN)}'
   )
 
   # positional

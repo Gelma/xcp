@@ -57,7 +57,7 @@ _xcp() {
     return
     ;;
 
-  -w | --workers)
+  -w | --workers | --checksum-workers)
     COMPREPLY=($(compgen -W "{0..$(_ncpus)}" -- "$cur")) # 0 == auto
     return
     ;;

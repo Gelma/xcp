@@ -14,8 +14,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *(xcp)* `--sync` metadata-only changes (permissions, atime, ownership, xattrs/ACLs, or flag changes like adding `--xattrs`/`--ownership`) are now applied in-place without re-copying file contents; `CopyHandle` now applies ownership before permissions so SUID/SGID bits are preserved when ownership matches.
 - *(libfs/xcp)* SUID (`0o4000`) and SGID (`0o2000`) bits are now stripped automatically whenever the effective destination UID/GID differs from the source (e.g. running as `root` without `--ownership`, or when `chown` fails).
 - *(xcp)* `--sync --dry-run` no longer creates the destination directory or deletes conflicting destination entries, and disables the visual progress bar.
-- *(xcp)* `--sync` now works with `--driver parblock` as well as `parfile`, and `--sync-full --no-clobber`, nested source/dest paths, and symlink sources (without `-L`) are properly rejected.
-- *(libfs)* `copy_node()` now uses `meta.rdev()` (instead of `meta.dev()`) and sets explicit permissions after `mknodat` so special files are not masked by `umask`. `copy_xattr()` warns and continues per attribute instead of aborting remaining xattrs/ACLs.
+- *(xcp)* `--sync` now works with `--driver parblock` (including `CopyHandle::finalise()` error propagation) as well as `parfile`, and rejects `--sync`/`--sync-full` combined with `--no-clobber` or `--backup`, orphan `--checksum-workers`, symlink sources (without `-L`), and same/nested source/dest paths (both `dest` inside `source` and `source` inside `dest`, including bind mounts via `(dev, ino)` ancestor checks).
+- *(xcp)* `--sync --hardlinks` now defers hard-link creation to a post-copy pass (`apply_hardlinks()`) so first-occurrence `nlink > 1` files copy and checksum in parallel across both `parfile` and `parblock` with consistent checksum error propagation and `--dry-run` notices.
+- *(xcp)* `copy_special_file()` no longer fails with `ENOENT` on non-Linux platforms where `fallback::copy_node()` skips creation, respects `--no-perms`, and `CopyHandle::finalise_copy()` now copies xattrs when `--no-perms --xattrs` are combined. `sync_dir_metadata()` resolves dereferenced directories before syncing xattrs, and `delete_stale()` warns on unreadable non-stale directories.
+- *(libfs)* `copy_node()` now uses `meta.rdev()` (instead of `meta.dev()`) and masks `mknodat` mode to `0o0777` (leaving explicit permission application to `copy_special_file()` when `!no_perms`). `copy_xattr()` warns and continues per attribute instead of aborting remaining xattrs/ACLs.
 
 ### <!-- 4 -->Performance
 
@@ -29,7 +31,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *(xcp)* New `--special` flag: enables copying of special files (character devices, block devices, sockets, FIFOs) during `--sync`. Without this flag, special files are skipped. Also enables block-device copying in normal (non-sync) mode.
 - *(xcp)* New `--xattrs` flag for `--sync`: synchronises extended attributes (including POSIX ACLs, stored as xattrs on Linux) even for files and directories that are otherwise unchanged (same mtime and size). Requires `--sync`.
 - *(xcp)* New `--sync-full` flag: activates all sync-related options at once (`--sync --hardlinks --special --xattrs --ownership`); implies `--sync` so it need not be specified separately.
-- *(xcp)* `--sync` now synchronises ownership, xattrs, permissions, and `atime`/`mtime` of directories (including read-only or unreadable directories such as `0555`/`0111`/`0000`) in a dedicated bottom-up post-pass after copy workers and deletion finish.
+- *(xcp)* New `--checksum` and `--checksum-workers` flags for `--sync`: verify files whose size and mtime match using parallel BLAKE3 hashing (`--checksum-workers` defaults to `0` = logical CPU count, capped to candidate count) and re-copy files whose content differs.
+- *(xcp)* Shell completions (`completions/xcp.bash`, `completions/xcp.fish`, `completions/xcp.zsh`) updated with all `--sync` and `--checksum` options.
 
 ## [0.24.9](https://github.com/tarka/xcp/compare/xcp-v0.24.8...xcp-v0.24.9) - 2026-10-27
 
