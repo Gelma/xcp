@@ -402,16 +402,63 @@ fn compute_blake3(path: &Path) -> Result<[u8; 32]> {
     Ok(*hasher.finalize().as_bytes())
 }
 
+/// Output of `sync_walker()` consumed by drivers after copy workers finish.
+pub struct SyncPlan {
+    /// Relative paths present in `source` (used by `delete_stale()`).
+    pub source_relpaths: HashSet<PathBuf>,
+    /// Deferred hard-link pairs `(first_dest, link_dest)` to apply after all
+    /// copy workers finish so `first_dest` already has its final inode.
+    pub hardlinks: Vec<(PathBuf, PathBuf)>,
+}
+
+/// Apply deferred hard links after all copy workers have finished.
+/// For each `(first_dest, target)`, skips if `target` already shares the same
+/// `(dev, ino)` as `first_dest`; otherwise removes any conflicting destination
+/// entry and creates the hard link.
+pub fn apply_hardlinks(hardlinks: &[(PathBuf, PathBuf)]) -> Result<()> {
+    for (first_dest, target) in hardlinks {
+        let needs_relink = match target.symlink_metadata() {
+            Err(_) => true,
+            Ok(dst_meta) if !dst_meta.file_type().is_file() => true,
+            Ok(dst_meta) => match first_dest.symlink_metadata() {
+                Ok(fd_meta) => {
+                    dst_meta.ino() != fd_meta.ino() || dst_meta.dev() != fd_meta.dev()
+                }
+                Err(_) => true,
+            },
+        };
+        if needs_relink {
+            if let Ok(m) = target.symlink_metadata() {
+                if m.file_type().is_dir() {
+                    remove_dir_all_writable(target)?;
+                } else {
+                    fs::remove_file(target)?;
+                }
+            }
+            debug!("Sync: hard-link {first_dest:?} -> {target:?}");
+            fs::hard_link(first_dest, target)?;
+        } else {
+            debug!("Sync: skip unchanged hard-link {target:?}");
+        }
+    }
+    Ok(())
+}
+
 /// Compare a batch of `(src, dst, src_meta, dst_meta)` file pairs by BLAKE3
 /// hash in parallel, queuing `Operation::Copy` for pairs whose content differs
 /// and synchronising metadata in-place when content matches.
+/// Returns the destination paths whose checksum differed (used in `--dry-run`
+/// to determine whether dependent hard links would need relinking).
 fn parallel_checksum(
     candidates: Vec<(PathBuf, PathBuf, Metadata, Metadata)>,
     config: &Arc<Config>,
     work_tx: &cbc::Sender<Operation>,
     stats: &Arc<dyn StatusUpdater>,
-) -> Result<()> {
-    let nworkers = config.num_checksum_workers();
+) -> Result<HashSet<PathBuf>> {
+    if candidates.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let nworkers = config.num_checksum_workers().min(candidates.len()).max(1);
     let (tx, rx) = cbc::unbounded::<(PathBuf, PathBuf, Metadata, Metadata)>();
 
     let handles: Vec<_> = (0..nworkers)
@@ -420,12 +467,14 @@ fn parallel_checksum(
             let wtx = work_tx.clone();
             let wstats = stats.clone();
             let wconfig = config.clone();
-            thread::spawn(move || -> Result<()> {
+            thread::spawn(move || -> Result<Vec<PathBuf>> {
+                let mut copied = Vec::new();
                 for (src, dst, src_meta, dst_meta) in wrx {
                     let src_hash = compute_blake3(&src)?;
                     let dst_hash = compute_blake3(&dst)?;
                     if src_hash != dst_hash {
                         debug!("Sync: checksum differs, queuing copy {:?}", src);
+                        copied.push(dst.clone());
                         if wconfig.dry_run {
                             wstats.send(StatusUpdate::Notice(format!(
                                 "would copy (checksum differs): {} -> {}",
@@ -443,7 +492,7 @@ fn parallel_checksum(
                         )?;
                     }
                 }
-                Ok(())
+                Ok(copied)
             })
         })
         .collect();
@@ -454,13 +503,15 @@ fn parallel_checksum(
     }
     drop(tx);
 
+    let mut all_copied = HashSet::new();
     for handle in handles {
-        handle
+        let worker_copied = handle
             .join()
             .map_err(|_| XcpError::CopyError("Error in parallel checksum".to_string()))??;
+        all_copied.extend(worker_copied);
     }
 
-    Ok(())
+    Ok(all_copied)
 }
 
 /// Return true when a source file's content must be re-copied over an existing
@@ -587,7 +638,7 @@ pub fn sync_walker(
     config: &Arc<Config>,
     work_tx: cbc::Sender<Operation>,
     stats: Arc<dyn StatusUpdater>,
-) -> Result<HashSet<PathBuf>> {
+) -> Result<SyncPlan> {
     debug!("Starting sync walk worker {:?}", thread::current().id());
 
     if !config.dry_run && !dest.exists() {
@@ -595,8 +646,12 @@ pub fn sync_walker(
     }
 
     let mut source_relpaths: HashSet<PathBuf> = HashSet::new();
-    // Maps (dev, ino) of hard-linked source files to (first_dest_path, was_copied).
-    let mut hardlink_map: HashMap<(u64, u64), (PathBuf, bool)> = HashMap::new();
+    // Maps (dev, ino) of hard-linked source files to first_dest_path.
+    let mut hardlink_map: HashMap<(u64, u64), PathBuf> = HashMap::new();
+    // Deferred (first_dest, link_dest) pairs to apply after copy workers join.
+    let mut deferred_hardlinks: Vec<(PathBuf, PathBuf)> = Vec::new();
+    // Destination paths scheduled for copy (used in dry-run for hard-link notices).
+    let mut dry_run_copied: HashSet<PathBuf> = HashSet::new();
     // Files whose metadata matches but content must be verified with BLAKE3.
     let mut checksum_candidates: Vec<(PathBuf, PathBuf, Metadata, Metadata)> = Vec::new();
     let gitignore = parse_ignore(source, config)?;
@@ -679,144 +734,55 @@ pub fn sync_walker(
                 source_relpaths.insert(rel.to_path_buf());
                 if config.preserve_hardlinks && meta.nlink() > 1 {
                     let key = (meta.dev(), meta.ino());
-                    if let Some((first_dest, first_copied)) = hardlink_map.get(&key).cloned() {
-                        let needs_relink = if first_copied && config.dry_run {
-                            true
-                        } else {
-                            match target.symlink_metadata() {
-                                Err(_) => true,
-                                Ok(dst_meta) if !dst_meta.file_type().is_file() => true,
-                                Ok(dst_meta) => match first_dest.symlink_metadata() {
-                                    Ok(fd_meta) => {
-                                        dst_meta.ino() != fd_meta.ino()
-                                            || dst_meta.dev() != fd_meta.dev()
-                                    }
-                                    Err(_) => true,
-                                },
-                            }
-                        };
-                        if needs_relink {
-                            if config.dry_run {
-                                stats.send(StatusUpdate::Notice(format!(
-                                    "would hard link: {} -> {}",
-                                    target.display(),
-                                    first_dest.display()
-                                )))?;
-                            } else {
-                                if let Ok(m) = target.symlink_metadata() {
-                                    if m.file_type().is_dir() {
-                                        remove_dir_all_writable(&target)?;
-                                    } else {
-                                        fs::remove_file(&target)?;
-                                    }
-                                }
-                                debug!("Sync: hard-link {first_dest:?} -> {target:?}");
-                                fs::hard_link(&first_dest, &target)?;
-                            }
-                        } else {
-                            debug!("Sync: skip unchanged hard-link {from:?}");
-                        }
-                    } else {
-                        let (is_conflict, should_copy, existing_meta) =
-                            match target.symlink_metadata() {
-                                Err(_) => (false, true, None),
-                                Ok(dst_meta) if !dst_meta.file_type().is_file() => {
-                                    (true, true, Some(dst_meta))
-                                }
-                                Ok(dst_meta) => {
-                                    let copy = needs_content_copy(&meta, &dst_meta, config);
-                                    (false, copy, Some(dst_meta))
-                                }
-                            };
-                        // When checksum is enabled and metadata matches, verify content inline.
-                        let should_copy = should_copy
-                            || (config.checksum && {
-                                match compute_blake3(&from).and_then(|sh| {
-                                    compute_blake3(&target).map(|dh| sh != dh)
-                                }) {
-                                    Ok(differs) => differs,
-                                    Err(e) => {
-                                        warn!("Checksum error for {from:?}: {e}");
-                                        false
-                                    }
-                                }
-                            });
-                        if should_copy {
-                            if config.dry_run {
-                                stats.send(StatusUpdate::Notice(format!(
-                                    "would copy: {} -> {}",
-                                    from.display(),
-                                    target.display()
-                                )))?;
-                            } else {
-                                if is_conflict
-                                    && let Some(dst_meta) = existing_meta
-                                {
-                                    if dst_meta.file_type().is_dir() {
-                                        remove_dir_all_writable(&target)?;
-                                    } else {
-                                        fs::remove_file(&target)?;
-                                    }
-                                }
-                                debug!("Sync: copy (hard-link first) {from:?} -> {target:?}");
-                                stats.send(StatusUpdate::Size(meta.len()))?;
-                                let mut hdl = CopyHandle::new(&from, &target, config)?;
-                                hdl.copy_file(&stats)?;
-                                hdl.finalise()?;
-                            }
-                            // Insert after copy succeeds (or dry-run notice is emitted)
-                            // so subsequent links never point to a missing target.
-                            hardlink_map.insert(key, (target.clone(), true));
-                        } else if let Some(dst_meta) = existing_meta {
-                            sync_entry_metadata(
-                                &from, &target, &meta, &dst_meta, false, config, &stats,
-                            )?;
-                            hardlink_map.insert(key, (target.clone(), false));
-                        }
+                    if let Some(first_dest) = hardlink_map.get(&key) {
+                        deferred_hardlinks.push((first_dest.clone(), target));
+                        continue;
                     }
-                } else {
-                    let (is_conflict, should_copy, existing_meta) =
-                        match target.symlink_metadata() {
-                            Err(_) => (false, true, None),
-                            Ok(dst_meta) if !dst_meta.file_type().is_file() => {
-                                (true, true, Some(dst_meta))
-                            }
-                            Ok(dst_meta) => {
-                                let copy = needs_content_copy(&meta, &dst_meta, config);
-                                (false, copy, Some(dst_meta))
-                            }
-                        };
-                    if should_copy {
-                        if config.dry_run {
-                            stats.send(StatusUpdate::Notice(format!(
-                                "would copy: {} -> {}",
-                                from.display(),
-                                target.display()
-                            )))?;
-                        } else {
-                            if is_conflict
-                                && let Some(dst_meta) = existing_meta
-                            {
-                                if dst_meta.file_type().is_dir() {
-                                    remove_dir_all_writable(&target)?;
-                                } else {
-                                    fs::remove_file(&target)?;
-                                }
-                            }
-                            debug!("Sync: copy {from:?} -> {target:?}");
-                            stats.send(StatusUpdate::Size(meta.len()))?;
-                            work_tx.send(Operation::Copy(from, target))?;
+                    hardlink_map.insert(key, target.clone());
+                }
+
+                let (is_conflict, should_copy, existing_meta) =
+                    match target.symlink_metadata() {
+                        Err(_) => (false, true, None),
+                        Ok(dst_meta) if !dst_meta.file_type().is_file() => {
+                            (true, true, Some(dst_meta))
                         }
-                    } else if let Some(dst_meta) = existing_meta {
-                        if config.checksum {
-                            // Defer content comparison to the parallel checksum phase.
-                            debug!("Sync: defer checksum check {from:?}");
-                            checksum_candidates.push((from, target, meta, dst_meta));
-                        } else {
-                            sync_entry_metadata(
-                                &from, &target, &meta, &dst_meta, false, config, &stats,
-                            )?;
+                        Ok(dst_meta) => {
+                            let copy = needs_content_copy(&meta, &dst_meta, config);
+                            (false, copy, Some(dst_meta))
                         }
+                    };
+                if should_copy {
+                    if config.dry_run {
+                        dry_run_copied.insert(target.clone());
+                        stats.send(StatusUpdate::Notice(format!(
+                            "would copy: {} -> {}",
+                            from.display(),
+                            target.display()
+                        )))?;
+                    } else {
+                        if is_conflict
+                            && let Some(dst_meta) = existing_meta
+                        {
+                            if dst_meta.file_type().is_dir() {
+                                remove_dir_all_writable(&target)?;
+                            } else {
+                                fs::remove_file(&target)?;
+                            }
+                        }
+                        debug!("Sync: copy {from:?} -> {target:?}");
+                        stats.send(StatusUpdate::Size(meta.len()))?;
+                        work_tx.send(Operation::Copy(from, target))?;
+                    }
+                } else if let Some(dst_meta) = existing_meta {
+                    if config.checksum {
+                        // Defer content comparison to the parallel checksum phase.
+                        debug!("Sync: defer checksum check {from:?}");
+                        checksum_candidates.push((from, target, meta, dst_meta));
+                    } else {
+                        sync_entry_metadata(
+                            &from, &target, &meta, &dst_meta, false, config, &stats,
+                        )?;
                     }
                 }
             }
@@ -903,10 +869,44 @@ pub fn sync_walker(
 
     if !checksum_candidates.is_empty() {
         debug!("Sync: running parallel checksum on {} candidates", checksum_candidates.len());
-        parallel_checksum(checksum_candidates, config, &work_tx, &stats)?;
+        let checksum_copied =
+            parallel_checksum(checksum_candidates, config, &work_tx, &stats)?;
+        if config.dry_run {
+            dry_run_copied.extend(checksum_copied);
+        }
     }
+
+    if config.dry_run {
+        for (first_dest, target) in &deferred_hardlinks {
+            let needs_relink = if dry_run_copied.contains(first_dest) {
+                true
+            } else {
+                match target.symlink_metadata() {
+                    Err(_) => true,
+                    Ok(dst_meta) if !dst_meta.file_type().is_file() => true,
+                    Ok(dst_meta) => match first_dest.symlink_metadata() {
+                        Ok(fd_meta) => {
+                            dst_meta.ino() != fd_meta.ino() || dst_meta.dev() != fd_meta.dev()
+                        }
+                        Err(_) => true,
+                    },
+                }
+            };
+            if needs_relink {
+                stats.send(StatusUpdate::Notice(format!(
+                    "would hard link: {} -> {}",
+                    target.display(),
+                    first_dest.display()
+                )))?;
+            }
+        }
+    }
+
     debug!("Sync walk-worker finished: {:?}", thread::current().id());
-    Ok(source_relpaths)
+    Ok(SyncPlan {
+        source_relpaths,
+        hardlinks: deferred_hardlinks,
+    })
 }
 
 /// Delete destination entries absent from `source_relpaths`. Must run after
@@ -979,6 +979,10 @@ pub fn delete_stale(
 /// with `remove_dir_all_writable` (directories) or `remove_file`
 /// (files/symlinks), so callers must pass only subtree roots.
 fn parallel_delete(roots: Vec<PathBuf>, nworkers: usize) -> Result<()> {
+    if roots.is_empty() {
+        return Ok(());
+    }
+    let nworkers = nworkers.min(roots.len()).max(1);
     let (tx, rx) = cbc::unbounded::<PathBuf>();
 
     let handles: Vec<_> = (0..nworkers)

@@ -19,7 +19,6 @@
 
 use crossbeam_channel as cbc;
 use log::{debug, error, info};
-use std::collections::HashSet;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -30,8 +29,8 @@ use crate::drivers::CopyDriver;
 use crate::errors::{Result, XcpError};
 use crate::feedback::{StatusUpdate, StatusUpdater};
 use crate::operations::{
-    copy_special_file, delete_stale, sync_dir_metadata, sync_walker, tree_walker, CopyHandle,
-    Operation,
+    apply_hardlinks, copy_special_file, delete_stale, sync_dir_metadata, sync_walker, tree_walker,
+    CopyHandle, Operation, SyncPlan,
 };
 
 // ********************************************************************** //
@@ -67,12 +66,12 @@ impl CopyDriver for Driver {
             let sc = stats.clone();
             let d = dest.to_path_buf();
             let o = self.config.clone();
-            thread::spawn(move || -> Result<Option<HashSet<PathBuf>>> {
+            thread::spawn(move || -> Result<Option<SyncPlan>> {
                 if o.sync {
                     let source = sources.into_iter().next()
                         .ok_or(XcpError::InvalidSource("Sync mode requires exactly one source"))?;
-                    let relpaths = sync_walker(&source, &d, &o, work_tx, sc)?;
-                    Ok(Some(relpaths))
+                    let plan = sync_walker(&source, &d, &o, work_tx, sc)?;
+                    Ok(Some(plan))
                 } else {
                     tree_walker(sources, &d, &o, work_tx, sc)?;
                     Ok(None)
@@ -94,18 +93,22 @@ impl CopyDriver for Driver {
             joins.push(copy_worker);
         }
 
-        let sync_relpaths = walk_worker.join()
+        let sync_plan = walk_worker.join()
             .map_err(|_| XcpError::CopyError("Error walking copy tree".to_string()))??;
         for handle in joins {
             handle.join()
                 .map_err(|_| XcpError::CopyError("Error during copy operation".to_string()))??;
         }
 
-        // Delete stale destination entries and apply directory metadata after
-        // all copy workers have finished so deletions never race with backups/copies
-        // and worker file creation cannot disturb directory timestamps or permissions.
-        if let (Some(source), Some(relpaths)) = (sync_source, sync_relpaths) {
-            delete_stale(dest, &relpaths, &self.config, &stats)?;
+        // Apply deferred hard links, delete stale destination entries, and apply
+        // directory metadata after all copy workers have finished so hard links
+        // target final inodes, deletions never race with copies, and worker file
+        // creation cannot disturb directory timestamps or permissions.
+        if let (Some(source), Some(plan)) = (sync_source, sync_plan) {
+            if !self.config.dry_run {
+                apply_hardlinks(&plan.hardlinks)?;
+            }
+            delete_stale(dest, &plan.source_relpaths, &self.config, &stats)?;
             if !self.config.dry_run {
                 sync_dir_metadata(&source, dest, &self.config)?;
             }

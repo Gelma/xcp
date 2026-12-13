@@ -19,7 +19,6 @@
 //! but has a higher overhead.
 
 use std::cmp;
-use std::collections::HashSet;
 use std::ops::Range;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
@@ -36,8 +35,8 @@ use crate::drivers::CopyDriver;
 use crate::errors::{Result, XcpError};
 use crate::feedback::{StatusUpdate, StatusUpdater};
 use crate::operations::{
-    copy_special_file, delete_stale, sync_dir_metadata, sync_walker, tree_walker, CopyHandle,
-    Operation,
+    apply_hardlinks, copy_special_file, delete_stale, sync_dir_metadata, sync_walker, tree_walker,
+    CopyHandle, Operation, SyncPlan,
 };
 use libfs::{copy_file_offset, map_extents, merge_extents, probably_sparse};
 
@@ -104,14 +103,14 @@ impl CopyDriver for Driver {
             let sc = stats.clone();
             let d = dest.to_path_buf();
             let c = self.config.clone();
-            thread::spawn(move || -> Result<Option<HashSet<PathBuf>>> {
+            thread::spawn(move || -> Result<Option<SyncPlan>> {
                 if c.sync {
                     let source = sources
                         .into_iter()
                         .next()
                         .ok_or(XcpError::InvalidSource("Sync mode requires exactly one source"))?;
-                    let relpaths = sync_walker(&source, &d, &c, file_tx, sc)?;
-                    Ok(Some(relpaths))
+                    let plan = sync_walker(&source, &d, &c, file_tx, sc)?;
+                    Ok(Some(plan))
                 } else {
                     tree_walker(sources, &d, &c, file_tx, sc)?;
                     Ok(None)
@@ -119,13 +118,16 @@ impl CopyDriver for Driver {
             })
         };
 
-        let sync_relpaths = walk_worker.join()
+        let sync_plan = walk_worker.join()
             .map_err(|_| XcpError::CopyError("Error walking copy tree".to_string()))??;
         dispatcher.join()
             .map_err(|_| XcpError::CopyError("Error dispatching copy operation".to_string()))??;
 
-        if let (Some(source), Some(relpaths)) = (sync_source, sync_relpaths) {
-            delete_stale(dest, &relpaths, &self.config, &stats)?;
+        if let (Some(source), Some(plan)) = (sync_source, sync_plan) {
+            if !self.config.dry_run {
+                apply_hardlinks(&plan.hardlinks)?;
+            }
+            delete_stale(dest, &plan.source_relpaths, &self.config, &stats)?;
             if !self.config.dry_run {
                 sync_dir_metadata(&source, dest, &self.config)?;
             }
@@ -137,15 +139,36 @@ impl CopyDriver for Driver {
 
 // ********************************************************************** //
 
+/// Wrapper around `CopyHandle` that propagates `finalise()` errors through
+/// `status_channel` when the last block worker releases its `Arc`.
+struct BlockCopyHandle {
+    handle: CopyHandle,
+    status_channel: Arc<dyn StatusUpdater>,
+}
+
+impl Drop for BlockCopyHandle {
+    fn drop(&mut self) {
+        if let Err(e) = self.handle.finalise() {
+            error!(
+                "Error finalising copy operation {:?} -> {:?}: {e}",
+                self.handle.infd, self.handle.outfd
+            );
+            let _ = self
+                .status_channel
+                .send(StatusUpdate::Error(XcpError::CopyError(e.to_string())));
+        }
+    }
+}
+
 fn queue_file_range(
-    handle: &Arc<CopyHandle>,
+    handle: &Arc<BlockCopyHandle>,
     range: Range<u64>,
     pool: &ThreadPool,
     status_channel: &Arc<dyn StatusUpdater>,
 ) -> Result<u64> {
     let len = range.end - range.start;
-    let bsize = handle.config.block_size;
-    let blocks = (len / bsize) + (if len % bsize > 0 { 1 } else { 0 });
+    let bsize = handle.handle.config.block_size;
+    let blocks = (len / bsize) + (if !len.is_multiple_of(bsize) { 1 } else { 0 });
 
     for blkn in 0..blocks {
         let harc = handle.clone();
@@ -154,7 +177,8 @@ fn queue_file_range(
         let off = range.start + (blkn * bsize);
 
         pool.execute(move || {
-            let copy_result = copy_file_offset(&harc.infd, &harc.outfd, bytes, off as i64);
+            let copy_result =
+                copy_file_offset(&harc.handle.infd, &harc.handle.outfd, bytes, off as i64);
             let stat_result = match copy_result {
                 Ok(bytes) => {
                     stat_tx.send(StatusUpdate::Copied(bytes as u64))
@@ -181,26 +205,29 @@ fn queue_file_blocks(
     status_channel: &Arc<dyn StatusUpdater>,
     config: &Arc<Config>,
 ) -> Result<u64> {
-    let handle = CopyHandle::new(source, dest, config)?;
+    let mut handle = CopyHandle::new(source, dest, config)?;
     let len = handle.metadata.len();
 
     if handle.try_reflink()? {
         info!("Reflinked, skipping rest of copy");
+        handle.finalise()?;
         return Ok(len);
     }
 
     // Put the open files in an Arc, which we drop once work has been
     // queued. This will keep the files open until all work has been
-    // consumed, then close them. (This may be overkill; opening the
-    // files in the workers would also be valid.)
-    let harc = Arc::new(handle);
+    // consumed, then finalise and close them.
+    let harc = Arc::new(BlockCopyHandle {
+        handle,
+        status_channel: status_channel.clone(),
+    });
 
     let queue_whole_file = || {
         queue_file_range(&harc, 0..len, pool, status_channel)
     };
 
-    if probably_sparse(&harc.infd)? {
-        if let Some(extents) = map_extents(&harc.infd)? {
+    if probably_sparse(&harc.handle.infd)? {
+        if let Some(extents) = map_extents(&harc.handle.infd)? {
             let sparse_map = merge_extents(extents)?;
             let mut queued = 0;
             for ext in sparse_map {
