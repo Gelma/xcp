@@ -17,12 +17,14 @@
 mod options;
 mod progress;
 
+use std::collections::HashSet;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::{result, thread};
 use std::sync::Arc;
 
 use glob::{glob, Paths};
-use libxcp::config::{Config, Reflink};
+use libxcp::config::{Backup, Config, Reflink};
 use libxcp::drivers::load_driver;
 use libxcp::errors::{Result, XcpError};
 use libxcp::feedback::{ChannelUpdater, StatusUpdate, StatusUpdater};
@@ -92,6 +94,9 @@ fn opts_check(opts: &Opts) -> Result<()> {
     if effective_sync && opts.no_clobber {
         return Err(XcpError::InvalidArguments("--sync and --no-clobber cannot be set at the same time.".to_string()).into());
     }
+    if effective_sync && opts.backup != Backup::None {
+        return Err(XcpError::InvalidArguments("--sync and --backup cannot be set at the same time.".to_string()).into());
+    }
     if opts.hardlinks && !effective_sync {
         return Err(XcpError::InvalidArguments("--hardlinks requires --sync or --sync-full".to_string()).into());
     }
@@ -103,6 +108,9 @@ fn opts_check(opts: &Opts) -> Result<()> {
     }
     if opts.checksum && !effective_sync {
         return Err(XcpError::InvalidArguments("--checksum requires --sync or --sync-full".to_string()).into());
+    }
+    if opts.checksum_workers != 0 && !opts.checksum {
+        return Err(XcpError::InvalidArguments("--checksum-workers requires --checksum".to_string()).into());
     }
     Ok(())
 }
@@ -157,6 +165,24 @@ fn main() -> Result<()> {
             return Err(XcpError::InvalidSource("Source is same as destination").into());
         }
         if canon_dest.starts_with(&canon_src) {
+            return Err(XcpError::InvalidSource("Cannot copy a directory into itself").into());
+        }
+        if canon_src.starts_with(&canon_dest) {
+            return Err(XcpError::InvalidSource("Cannot sync a directory into one of its ancestors (would delete source)").into());
+        }
+        // Device/inode ancestor check: catches bind mounts and aliased paths
+        // where canonical path prefixes do not overlap.
+        let src_id = (src_meta.dev(), src_meta.ino());
+        if let Ok(dst_meta) = dest.metadata() {
+            let dst_id = (dst_meta.dev(), dst_meta.ino());
+            if src_id == dst_id {
+                return Err(XcpError::InvalidSource("Source is same as destination").into());
+            }
+            if ancestor_dev_inos(&canon_src).contains(&dst_id) {
+                return Err(XcpError::InvalidSource("Cannot sync a directory into one of its ancestors (would delete source)").into());
+            }
+        }
+        if ancestor_dev_inos(&canon_dest).contains(&src_id) {
             return Err(XcpError::InvalidSource("Cannot copy a directory into itself").into());
         }
     } else {
@@ -259,4 +285,18 @@ fn resolve_path(path: &Path) -> std::io::Result<PathBuf> {
         base.push(part);
     }
     Ok(base)
+}
+
+/// Collect `(dev, ino)` pairs for `path` (if it exists) and all of its
+/// existing ancestor directories up to `/`.
+fn ancestor_dev_inos(path: &Path) -> HashSet<(u64, u64)> {
+    let mut ids = HashSet::new();
+    let mut cur = Some(path);
+    while let Some(p) = cur {
+        if let Ok(meta) = p.metadata() {
+            ids.insert((meta.dev(), meta.ino()));
+        }
+        cur = p.parent();
+    }
+    ids
 }
