@@ -2855,9 +2855,9 @@ fn sync_checksum_partial_mismatch() {
 
     // Tamper diff.txt in dst with same-size content, keep mtime to fool metadata check.
     let saved_mtime = src.join("diff.txt").metadata().unwrap().modified().unwrap();
-    write(&dst.join("diff.txt"), "v2x").unwrap();
+    write(dst.join("diff.txt"), "v2x").unwrap();
     let ft = FileTimes::new().set_modified(saved_mtime);
-    File::open(&dst.join("diff.txt")).unwrap().set_times(ft).unwrap();
+    File::open(dst.join("diff.txt")).unwrap().set_times(ft).unwrap();
 
     // same.txt is genuinely unchanged; record its inode.
     let inode_same_before = dst.join("same.txt").metadata().unwrap().ino();
@@ -2902,4 +2902,155 @@ fn sync_checksum_detects_tampered_hardlinked_file() {
 
     assert!(out.status.success());
     assert!(file_contains(&dst_file1, "v1").unwrap(), "hard-linked file must have been re-copied");
+    assert_eq!(
+        dst_file1.metadata().unwrap().ino(),
+        dst.join("file2.txt").metadata().unwrap().ino(),
+        "hard-linked files must remain linked after checksum re-copy"
+    );
+}
+
+/// --sync must refuse when source is nested inside destination (otherwise delete_stale would wipe source).
+#[test]
+fn sync_rejects_source_inside_dest() {
+    let dir = tempdir_rel().unwrap();
+    let parent = dir.path().join("parent");
+    let src = parent.join("src");
+    create_dir_all(&src).unwrap();
+    create_file(&src.join("keep.txt"), "precious").unwrap();
+
+    let out = run(&["--sync", src.to_str().unwrap(), parent.to_str().unwrap()]).unwrap();
+    assert!(!out.status.success(), "--sync must reject source inside destination");
+    assert!(
+        file_contains(&src.join("keep.txt"), "precious").unwrap(),
+        "source directory must not be deleted"
+    );
+}
+
+/// --sync and --sync-full must reject --backup != none.
+#[test]
+fn sync_incompatible_with_backup() {
+    let dir = tempdir_rel().unwrap();
+    let src = dir.path().join("src");
+    let dst = dir.path().join("dst");
+    create_dir_all(&src).unwrap();
+
+    let out = run(&[
+        "--sync", "--backup=numbered",
+        src.to_str().unwrap(),
+        dst.to_str().unwrap(),
+    ]).unwrap();
+    assert!(!out.status.success(), "--sync with --backup=numbered must fail");
+
+    let out = run(&[
+        "--sync-full", "--backup=auto",
+        src.to_str().unwrap(),
+        dst.to_str().unwrap(),
+    ]).unwrap();
+    assert!(!out.status.success(), "--sync-full with --backup=auto must fail");
+}
+
+/// --checksum-workers without --checksum must fail.
+#[test]
+fn sync_checksum_workers_requires_checksum() {
+    let dir = tempdir_rel().unwrap();
+    let src = dir.path().join("src");
+    let dst = dir.path().join("dst");
+    create_dir_all(&src).unwrap();
+
+    let out = run(&[
+        "--sync", "--checksum-workers", "2",
+        src.to_str().unwrap(),
+        dst.to_str().unwrap(),
+    ]).unwrap();
+    assert!(!out.status.success(), "--checksum-workers without --checksum must fail");
+}
+
+/// --sync --checksum --hardlinks --dry-run must report both checksum mismatch and hard-link relink.
+#[test]
+fn sync_checksum_hardlinks_dry_run_reports_checksum_and_hardlink() {
+    let dir = tempdir_rel().unwrap();
+    let src = dir.path().join("src");
+    let dst = dir.path().join("dst");
+    create_dir_all(&src).unwrap();
+    create_file(&src.join("a.txt"), "v1").unwrap();
+    fs::hard_link(src.join("a.txt"), src.join("b.txt")).unwrap();
+
+    let out = run(&["--sync", "--hardlinks", src.to_str().unwrap(), dst.to_str().unwrap()]).unwrap();
+    assert!(out.status.success());
+
+    let dst_a = dst.join("a.txt");
+    let saved_mtime = dst_a.metadata().unwrap().modified().unwrap();
+    write(&dst_a, "v2").unwrap();
+    let ft = FileTimes::new().set_modified(saved_mtime);
+    File::open(&dst_a).unwrap().set_times(ft).unwrap();
+
+    let out = run(&[
+        "--sync", "--checksum", "--hardlinks", "--dry-run",
+        src.to_str().unwrap(),
+        dst.to_str().unwrap(),
+    ]).unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("would copy (checksum differs):"),
+        "expected checksum notice in stdout, got: {stdout}"
+    );
+    assert!(
+        stdout.contains("would hard link:"),
+        "expected hard link notice in stdout, got: {stdout}"
+    );
+    // Dry-run must not modify dst.
+    assert!(file_contains(&dst_a, "v2").unwrap());
+}
+
+/// --sync --hardlinks works with --driver parblock and preserves inodes.
+#[test]
+#[cfg(feature = "parblock")]
+fn sync_hardlinks_works_with_parblock() {
+    let dir = tempdir_rel().unwrap();
+    let src = dir.path().join("src");
+    let dst = dir.path().join("dst");
+    create_dir_all(&src).unwrap();
+    create_file(&src.join("a.txt"), "hello parblock").unwrap();
+    fs::hard_link(src.join("a.txt"), src.join("b.txt")).unwrap();
+
+    let out = run(&[
+        "--sync", "--hardlinks", "--driver", "parblock",
+        src.to_str().unwrap(),
+        dst.to_str().unwrap(),
+    ]).unwrap();
+    assert!(out.status.success());
+    assert!(file_contains(&dst.join("a.txt"), "hello parblock").unwrap());
+    assert_eq!(
+        dst.join("a.txt").metadata().unwrap().ino(),
+        dst.join("b.txt").metadata().unwrap().ino(),
+        "parblock must preserve hard links in --sync mode"
+    );
+}
+
+/// --sync --no-perms --xattrs must still copy xattrs on newly copied files.
+#[test]
+#[cfg_attr(feature = "test_no_xattr", ignore = "No FS support")]
+fn sync_no_perms_with_xattrs_copies_xattrs_on_new_file() {
+    let dir = tempdir_rel().unwrap();
+    let src = dir.path().join("src");
+    let dst = dir.path().join("dst");
+    create_dir_all(&src).unwrap();
+    let src_file = src.join("f.txt");
+    create_file(&src_file, "xattr-data").unwrap();
+    if xattr::set(&src_file, "user.sync_test", b"val42").is_err() {
+        return; // filesystem does not support user.* xattrs
+    }
+
+    let out = run(&[
+        "--sync", "--no-perms", "--xattrs",
+        src.to_str().unwrap(),
+        dst.to_str().unwrap(),
+    ]).unwrap();
+    assert!(out.status.success());
+    assert_eq!(
+        xattr::get(dst.join("f.txt"), "user.sync_test").unwrap().as_deref(),
+        Some(b"val42".as_slice()),
+        "xattrs must be copied on new files when --xattrs is set even with --no-perms"
+    );
 }
