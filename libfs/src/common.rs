@@ -30,7 +30,7 @@ use xattr::FileExt;
 use crate::errors::{Result, Error};
 use crate::{Extent, XATTR_SUPPORTED, copy_sparse, probably_sparse, copy_file_bytes};
 
-fn copy_xattr(infd: &File, outfd: &File) -> Result<()> {
+pub fn copy_xattr(infd: &File, outfd: &File) -> Result<()> {
     if XATTR_SUPPORTED {
         debug!("Starting xattr copy...");
         for attr in infd.list_xattr()? {

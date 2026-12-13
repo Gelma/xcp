@@ -48,6 +48,7 @@ pub use common::{
     copy_permissions,
     copy_timestamps,
     copy_timestamps_path,
+    copy_xattr,
     effective_permissions,
     is_same_file,
     mask_special_mode_bits,

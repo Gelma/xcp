@@ -240,13 +240,11 @@ pub fn copy_node(src: &Path, dest: &Path) -> Result<()> {
     use std::os::unix::fs::MetadataExt;
     let meta = src.symlink_metadata()?;
     let rmode = RawMode::from(meta.permissions().mode());
-    let mode = Mode::from_raw_mode(rmode);
+    let mode = Mode::from_raw_mode(rmode & 0o0777);
     let ftype = FileType::from_raw_mode(rmode);
     let dev = meta.rdev();
 
     mknodat(CWD, dest, ftype, mode, dev)?;
-    let dst_meta = dest.symlink_metadata()?;
-    std::fs::set_permissions(dest, crate::common::effective_permissions(&meta, &dst_meta))?;
     Ok(())
 }
 

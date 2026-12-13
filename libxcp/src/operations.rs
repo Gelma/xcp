@@ -25,8 +25,9 @@ use std::sync::Arc;
 use crossbeam_channel as cbc;
 use libfs::{
     allocate_file, copy_file_bytes, copy_node, copy_owner, copy_permissions,
-    copy_timestamps, copy_timestamps_path, effective_permissions, mask_special_mode_bits,
-    next_sparse_segments, probably_sparse, reflink, sync, sync_xattrs, xattrs_differ, FileType,
+    copy_timestamps, copy_timestamps_path, copy_xattr, effective_permissions,
+    mask_special_mode_bits, next_sparse_segments, probably_sparse, reflink, sync, sync_xattrs,
+    xattrs_differ, FileType,
 };
 use log::{debug, error, info, warn};
 use walkdir::WalkDir;
@@ -152,6 +153,10 @@ impl CopyHandle {
         }
         if !self.config.no_perms {
             copy_permissions(&self.infd, &self.outfd)?;
+        } else if self.config.copy_xattrs
+            && let Err(e) = copy_xattr(&self.infd, &self.outfd)
+        {
+            warn!("Failed to copy xattrs for {:?}: {e}", self.infd);
         }
         if !self.config.no_timestamps {
             copy_timestamps(&self.infd, &self.outfd)?;
@@ -366,6 +371,12 @@ pub fn copy_special_file(from: &Path, to: &Path, config: &Config) -> Result<()> 
         }
     }
     copy_node(from, to)?;
+    // On non-Linux platforms, fallback::copy_node warns and does not create `to`.
+    match to.symlink_metadata() {
+        Ok(_) => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    }
     if let Ok(src_meta) = from.symlink_metadata() {
         if config.ownership
             && let Err(e) = lchown(to, Some(src_meta.uid()), Some(src_meta.gid()))
@@ -932,19 +943,31 @@ pub fn delete_stale(
         return Ok(());
     }
 
-    let all_to_delete: Vec<PathBuf> = WalkDir::new(dest)
-        .follow_root_links(false)
-        .into_iter()
-        .filter_map(|e| e.ok())
-        .filter(|e| {
-            let rel = match e.path().strip_prefix(dest) {
-                Ok(r) => r,
-                Err(_) => return false,
-            };
-            !empty_path(rel) && !source_relpaths.contains(rel)
-        })
-        .map(|e| e.into_path())
-        .collect();
+    let mut all_to_delete: Vec<PathBuf> = Vec::new();
+    for entry_res in WalkDir::new(dest).follow_root_links(false) {
+        match entry_res {
+            Ok(e) => {
+                if let Ok(rel) = e.path().strip_prefix(dest)
+                    && !empty_path(rel)
+                    && !source_relpaths.contains(rel)
+                {
+                    all_to_delete.push(e.into_path());
+                }
+            }
+            Err(e) => {
+                // Only warn when an unreadable path is inside a non-stale
+                // directory (stale unreadable dirs are removed by their root).
+                let is_inside_stale = e
+                    .path()
+                    .and_then(|p| p.strip_prefix(dest).ok())
+                    .map(|rel| !empty_path(rel) && !source_relpaths.contains(rel))
+                    .unwrap_or(false);
+                if !is_inside_stale {
+                    warn!("Error walking destination during stale scan: {e}");
+                }
+            }
+        }
+    }
 
     if all_to_delete.is_empty() {
         return Ok(());
@@ -1074,9 +1097,15 @@ pub fn sync_dir_metadata(source: &Path, dest: &Path, config: &Config) -> Result<
             _ => continue,
         };
 
+        let from = if config.dereference {
+            canonicalize(&epath).unwrap_or_else(|_| epath.clone())
+        } else {
+            epath.clone()
+        };
+
         let need_owner = config.ownership
             && (meta.uid() != dst_meta.uid() || meta.gid() != dst_meta.gid());
-        let need_xattrs = config.copy_xattrs && xattrs_differ(&epath, &target);
+        let need_xattrs = config.copy_xattrs && xattrs_differ(&from, &target);
         let expected_mode = expected_dest_mode(&meta, &dst_meta, config.ownership);
         let need_perms = !config.no_perms
             && ((expected_mode & 0o7777) != (dst_meta.mode() & 0o7777)
@@ -1094,7 +1123,7 @@ pub fn sync_dir_metadata(source: &Path, dest: &Path, config: &Config) -> Result<
             warn!("Failed to sync ownership for directory {target:?}: {e}");
         }
         if need_xattrs
-            && let Err(e) = sync_xattrs(&epath, &target)
+            && let Err(e) = sync_xattrs(&from, &target)
         {
             warn!("Failed to sync xattrs for directory {target:?}: {e}");
         }
