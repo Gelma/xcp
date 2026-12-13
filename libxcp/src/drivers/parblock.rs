@@ -35,8 +35,8 @@ use crate::drivers::CopyDriver;
 use crate::errors::{Result, XcpError};
 use crate::feedback::{StatusUpdate, StatusUpdater};
 use crate::operations::{
-    apply_hardlinks, copy_special_file, delete_stale, sync_dir_metadata, sync_walker, tree_walker,
-    CopyHandle, Operation, SyncPlan,
+    apply_hardlinks, copy_special_file, delete_stale, restore_widened_dirs, sync_dir_metadata,
+    sync_walker, tree_walker, CopyHandle, Operation, SyncPlan,
 };
 use libfs::{copy_file_offset, map_extents, merge_extents, probably_sparse};
 
@@ -129,7 +129,10 @@ impl CopyDriver for Driver {
             }
             delete_stale(dest, &plan.source_relpaths, &self.config, &stats)?;
             if !self.config.dry_run {
-                sync_dir_metadata(&source, dest, &self.config)?;
+                sync_dir_metadata(&source, dest, &self.config, plan.timestamp_granularity)?;
+                if self.config.no_perms {
+                    restore_widened_dirs(&plan.widened_dirs);
+                }
             }
         }
 

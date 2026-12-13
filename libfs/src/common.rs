@@ -157,6 +157,7 @@ impl TimestampGranularity {
 }
 
 /// Find the deepest existing ancestor of `path` (or `path` itself if it exists).
+#[cfg(all(target_os = "linux", feature = "use_linux"))]
 pub(crate) fn existing_ancestor(path: &Path) -> &Path {
     let mut cur = path;
     while !cur.exists() {

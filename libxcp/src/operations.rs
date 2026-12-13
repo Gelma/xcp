@@ -26,8 +26,8 @@ use crossbeam_channel as cbc;
 use libfs::{
     allocate_file, copy_file_bytes, copy_node, copy_owner, copy_permissions,
     copy_timestamps, copy_timestamps_path, copy_xattr, effective_permissions,
-    mask_special_mode_bits, next_sparse_segments, probably_sparse, reflink, sync, sync_xattrs,
-    xattrs_differ, FileType,
+    fs_timestamp_granularity, mask_special_mode_bits, next_sparse_segments, probably_sparse,
+    reflink, sync, sync_xattrs, xattrs_differ, FileType, TimestampGranularity,
 };
 use log::{debug, error, info, warn};
 use walkdir::WalkDir;
@@ -340,18 +340,33 @@ pub fn remove_dir_all_writable(path: &Path) -> Result<()> {
 }
 
 /// Ensure a destination directory has owner `rwx` (`0o700`) during the sync
-/// walk so copy workers and deletion can modify entries inside it. Final
-/// permissions are applied bottom-up by `sync_dir_metadata()`.
-fn ensure_dir_writable(dir: &Path) -> Result<()> {
+/// walk so copy workers and deletion can modify entries inside it. Returns the
+/// original mode when permissions were widened so `--no-perms` can restore it
+/// after copy and deletion complete.
+fn ensure_dir_writable(dir: &Path) -> Result<Option<u32>> {
     if let Ok(meta) = dir.symlink_metadata()
         && meta.file_type().is_dir()
         && meta.mode() & 0o700 != 0o700
     {
+        let orig_mode = meta.mode();
         let mut perms = meta.permissions();
-        perms.set_mode(meta.mode() | 0o700);
+        perms.set_mode(orig_mode | 0o700);
         fs::set_permissions(dir, perms)?;
+        return Ok(Some(orig_mode));
     }
-    Ok(())
+    Ok(None)
+}
+
+/// Restore original modes on destination directories that were temporarily
+/// widened to `0o700` by `ensure_dir_writable()` when `--no-perms` is set.
+/// Iterates in reverse (deepest-first) order so child dirs are restored before
+/// their parents.
+pub fn restore_widened_dirs(widened_dirs: &[(PathBuf, u32)]) {
+    for (dir, orig_mode) in widened_dirs.iter().rev() {
+        if let Err(e) = fs::set_permissions(dir, fs::Permissions::from_mode(*orig_mode)) {
+            warn!("Failed to restore permissions on {dir:?}: {e}");
+        }
+    }
 }
 
 /// Copy a special file (FIFO, socket, char/block device) and apply its metadata.
@@ -364,7 +379,7 @@ pub fn copy_special_file(from: &Path, to: &Path, config: &Config) -> Result<()> 
             )
             .into());
         }
-        if m.file_type().is_dir() {
+        if m.file_type().is_dir() && config.sync {
             remove_dir_all_writable(to)?;
         } else {
             fs::remove_file(to)?;
@@ -420,6 +435,11 @@ pub struct SyncPlan {
     /// Deferred hard-link pairs `(first_dest, link_dest)` to apply after all
     /// copy workers finish so `first_dest` already has its final inode.
     pub hardlinks: Vec<(PathBuf, PathBuf)>,
+    /// Directories widened by `ensure_dir_writable()` with their original mode,
+    /// restored after sync when `--no-perms` is set.
+    pub widened_dirs: Vec<(PathBuf, u32)>,
+    /// Effective timestamp granularity (coarsest of source and destination FS).
+    pub timestamp_granularity: TimestampGranularity,
 }
 
 /// Apply deferred hard links after all copy workers have finished.
@@ -463,6 +483,7 @@ pub fn apply_hardlinks(hardlinks: &[(PathBuf, PathBuf)]) -> Result<()> {
 fn parallel_checksum(
     candidates: Vec<(PathBuf, PathBuf, Metadata, Metadata)>,
     config: &Arc<Config>,
+    gran: TimestampGranularity,
     work_tx: &cbc::Sender<Operation>,
     stats: &Arc<dyn StatusUpdater>,
 ) -> Result<HashSet<PathBuf>> {
@@ -499,7 +520,7 @@ fn parallel_checksum(
                     } else {
                         debug!("Sync: skip unchanged (checksum match) {:?}", src);
                         sync_entry_metadata(
-                            &src, &dst, &src_meta, &dst_meta, false, &wconfig, &wstats,
+                            &src, &dst, &src_meta, &dst_meta, false, &wconfig, gran, &wstats,
                         )?;
                     }
                 }
@@ -526,15 +547,24 @@ fn parallel_checksum(
 }
 
 /// Return true when a source file's content must be re-copied over an existing
-/// destination file. Compares size and (unless `--no-timestamps` is set) mtime
-/// at nanosecond precision. Metadata-only differences (permissions, atime,
-/// ownership, xattrs) do not trigger a data re-copy.
-fn needs_content_copy(src: &Metadata, dst: &Metadata, config: &Config) -> bool {
+/// destination file. Compares size and (unless `--no-timestamps` or `--checksum`
+/// is set) mtime using the coarsest timestamp granularity of source and
+/// destination filesystems. In `--checksum` mode, same-size files are always
+/// verified via BLAKE3 regardless of mtime (matching `rsync -c`).
+fn needs_content_copy(
+    src: &Metadata,
+    dst: &Metadata,
+    config: &Config,
+    gran: TimestampGranularity,
+) -> bool {
     if src.len() != dst.len() {
         return true;
     }
+    if config.checksum {
+        return false;
+    }
     if !config.no_timestamps
-        && (src.mtime() != dst.mtime() || src.mtime_nsec() != dst.mtime_nsec())
+        && !gran.equal(src.mtime(), src.mtime_nsec(), dst.mtime(), dst.mtime_nsec())
     {
         return true;
     }
@@ -572,6 +602,7 @@ fn sync_entry_metadata(
     dst_meta: &Metadata,
     is_symlink: bool,
     config: &Config,
+    gran: TimestampGranularity,
     stats: &Arc<dyn StatusUpdater>,
 ) -> Result<()> {
     let need_owner = config.ownership
@@ -587,10 +618,17 @@ fn sync_entry_metadata(
             || need_owner
             || need_xattrs);
     let need_times = !config.no_timestamps
-        && (src_meta.mtime() != dst_meta.mtime()
-            || src_meta.mtime_nsec() != dst_meta.mtime_nsec()
-            || src_meta.atime() != dst_meta.atime()
-            || src_meta.atime_nsec() != dst_meta.atime_nsec());
+        && (!gran.equal(
+            src_meta.mtime(),
+            src_meta.mtime_nsec(),
+            dst_meta.mtime(),
+            dst_meta.mtime_nsec(),
+        ) || !gran.equal(
+            src_meta.atime(),
+            src_meta.atime_nsec(),
+            dst_meta.atime(),
+            dst_meta.atime_nsec(),
+        ));
 
     if !need_owner && !need_xattrs && !need_perms && !need_times {
         return Ok(());
@@ -656,11 +694,17 @@ pub fn sync_walker(
         create_dir_all(dest)?;
     }
 
+    let timestamp_granularity =
+        fs_timestamp_granularity(source).coarsest(fs_timestamp_granularity(dest));
+    debug!("Sync: effective timestamp granularity = {timestamp_granularity:?}");
+
     let mut source_relpaths: HashSet<PathBuf> = HashSet::new();
     // Maps (dev, ino) of hard-linked source files to first_dest_path.
     let mut hardlink_map: HashMap<(u64, u64), PathBuf> = HashMap::new();
     // Deferred (first_dest, link_dest) pairs to apply after copy workers join.
     let mut deferred_hardlinks: Vec<(PathBuf, PathBuf)> = Vec::new();
+    // Directories widened by ensure_dir_writable() (for restoration under --no-perms).
+    let mut widened_dirs: Vec<(PathBuf, u32)> = Vec::new();
     // Destination paths scheduled for copy (used in dry-run for hard-link notices).
     let mut dry_run_copied: HashSet<PathBuf> = HashSet::new();
     // Files whose metadata matches but content must be verified with BLAKE3.
@@ -729,15 +773,25 @@ pub fn sync_walker(
                     Ok(dst_meta) => {
                         if config.dry_run {
                             sync_entry_metadata(
-                                &from, &target, &meta, &dst_meta, false, config, &stats,
+                                &from,
+                                &target,
+                                &meta,
+                                &dst_meta,
+                                false,
+                                config,
+                                timestamp_granularity,
+                                &stats,
                             )?;
                         }
                     }
                 }
                 if !config.dry_run {
                     // Keep target writable while workers/deletion run inside it;
-                    // sync_dir_metadata() applies final owner/xattrs/perms/times.
-                    ensure_dir_writable(&target)?;
+                    // sync_dir_metadata() applies final owner/xattrs/perms/times
+                    // (and restore_widened_dirs() restores original modes under --no-perms).
+                    if let Some(orig_mode) = ensure_dir_writable(&target)? {
+                        widened_dirs.push((target.clone(), orig_mode));
+                    }
                 }
             }
 
@@ -759,7 +813,8 @@ pub fn sync_walker(
                             (true, true, Some(dst_meta))
                         }
                         Ok(dst_meta) => {
-                            let copy = needs_content_copy(&meta, &dst_meta, config);
+                            let copy =
+                                needs_content_copy(&meta, &dst_meta, config, timestamp_granularity);
                             (false, copy, Some(dst_meta))
                         }
                     };
@@ -792,7 +847,14 @@ pub fn sync_walker(
                         checksum_candidates.push((from, target, meta, dst_meta));
                     } else {
                         sync_entry_metadata(
-                            &from, &target, &meta, &dst_meta, false, config, &stats,
+                            &from,
+                            &target,
+                            &meta,
+                            &dst_meta,
+                            false,
+                            config,
+                            timestamp_granularity,
+                            &stats,
                         )?;
                     }
                 }
@@ -839,7 +901,14 @@ pub fn sync_walker(
                     }
                 } else if let Some(dst_meta) = existing_meta {
                     sync_entry_metadata(
-                        &from, &target, &meta, &dst_meta, true, config, &stats,
+                        &from,
+                        &target,
+                        &meta,
+                        &dst_meta,
+                        true,
+                        config,
+                        timestamp_granularity,
+                        &stats,
                     )?;
                 }
             }
@@ -850,7 +919,14 @@ pub fn sync_walker(
                     match target.symlink_metadata() {
                         Ok(dst_meta) if special_matches(&meta, &dst_meta) => {
                             sync_entry_metadata(
-                                &from, &target, &meta, &dst_meta, false, config, &stats,
+                                &from,
+                                &target,
+                                &meta,
+                                &dst_meta,
+                                false,
+                                config,
+                                timestamp_granularity,
+                                &stats,
                             )?;
                         }
                         _ => {
@@ -880,8 +956,13 @@ pub fn sync_walker(
 
     if !checksum_candidates.is_empty() {
         debug!("Sync: running parallel checksum on {} candidates", checksum_candidates.len());
-        let checksum_copied =
-            parallel_checksum(checksum_candidates, config, &work_tx, &stats)?;
+        let checksum_copied = parallel_checksum(
+            checksum_candidates,
+            config,
+            timestamp_granularity,
+            &work_tx,
+            &stats,
+        )?;
         if config.dry_run {
             dry_run_copied.extend(checksum_copied);
         }
@@ -917,6 +998,8 @@ pub fn sync_walker(
     Ok(SyncPlan {
         source_relpaths,
         hardlinks: deferred_hardlinks,
+        widened_dirs,
+        timestamp_granularity,
     })
 }
 
@@ -1045,7 +1128,12 @@ fn parallel_delete(roots: Vec<PathBuf>, nworkers: usize) -> Result<()> {
 /// Walks in `contents_first` order so innermost directories are finalised
 /// before their parents, ensuring read-only permissions do not block child
 /// operations and parent accesses do not disturb child timestamps.
-pub fn sync_dir_metadata(source: &Path, dest: &Path, config: &Config) -> Result<()> {
+pub fn sync_dir_metadata(
+    source: &Path,
+    dest: &Path,
+    config: &Config,
+    gran: TimestampGranularity,
+) -> Result<()> {
     if config.no_timestamps && config.no_perms && !config.ownership && !config.copy_xattrs {
         return Ok(());
     }
@@ -1112,10 +1200,13 @@ pub fn sync_dir_metadata(source: &Path, dest: &Path, config: &Config) -> Result<
                 || need_owner
                 || need_xattrs);
         let need_times = !config.no_timestamps
-            && (meta.mtime() != dst_meta.mtime()
-                || meta.mtime_nsec() != dst_meta.mtime_nsec()
-                || meta.atime() != dst_meta.atime()
-                || meta.atime_nsec() != dst_meta.atime_nsec());
+            && (!gran.equal(meta.mtime(), meta.mtime_nsec(), dst_meta.mtime(), dst_meta.mtime_nsec())
+                || !gran.equal(
+                    meta.atime(),
+                    meta.atime_nsec(),
+                    dst_meta.atime(),
+                    dst_meta.atime_nsec(),
+                ));
 
         if need_owner
             && let Err(e) = lchown(&target, Some(meta.uid()), Some(meta.gid()))
