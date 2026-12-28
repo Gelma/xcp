@@ -16,7 +16,7 @@
   - `operations.rs`: `CopyHandle`, `tree_walker`, `sync_walker`, `SyncPlan`, `apply_hardlinks`, `restore_widened_dirs`, `parallel_checksum`, `compute_blake3`, `delete_stale`, `parallel_delete`, `sync_dir_metadata`, `copy_special_file`, `remove_dir_all_writable`.
   - `feedback.rs`: `StatusUpdate::{Copied, Size, Error, Notice}` and `ChannelUpdater` / `NoopUpdater`.
 - `libfs/` (low-level filesystem primitives):
-  - `common.rs`: `copy_xattr`, `copy_permissions`, `copy_timestamps`, `copy_timestamps_path` (`utimensat` with `AtFlags::SYMLINK_NOFOLLOW`), `copy_owner`, `xattrs_differ`, `sync_xattrs`, `sync`, `TimestampGranularity`.
+  - `common.rs`: `copy_xattr`, `copy_permissions`, `copy_timestamps`, `copy_timestamps_path` (`utimensat` with `AtFlags::SYMLINK_NOFOLLOW`), `copy_owner` (skips `fchown` when UID/GID already match and passes `None` for any unchanged ID), `xattrs_differ`, `sync_xattrs`, `sync`, `TimestampGranularity`.
   - `linux.rs`: `copy_file_bytes`, `copy_file_offset`, `probably_sparse`, `map_extents`, `copy_sparse`, `copy_node` (uses `meta.rdev()` and masks `mknodat` mode to `0o0777`), `fs_timestamp_granularity` (`statfs`-based detection for FAT/exFAT/ISO9660/SquashFS/HFS+/ReiserFS), `reflink`.
   - `fallback.rs`: non-Linux fallback stubs/userspace copy.
 - `tests/`: Integration tests (`common.rs`, `linux.rs`, `util.rs`).
@@ -25,9 +25,11 @@
 
 `xcp --sync [OPTIONS] <SOURCE_DIR> <DEST_DIR>` mirrors `<SOURCE_DIR>` into `<DEST_DIR>` without block-level deltas:
 
-1. **CLI Validation (`src/main.rs`)**:
+1. **CLI Validation & Defaults (`src/main.rs`, `src/options.rs`)**:
+   - `--sync` enables `Config::ownership` and `Config::preserve_hardlinks` by default (just like `--sync-full`, which additionally enables `copy_special` and `copy_xattrs`). `--no-ownership` and `--no-hardlinks` explicitly opt out of those defaults, while `--ownership` (`-o`) and `--hardlinks` remain accepted for explicitness and backwards compatibility.
+   - Rejects conflicting pairs (`--ownership` + `--no-ownership`, `--hardlinks` + `--no-hardlinks`, `--force` + `--no-clobber`).
    - Rejects `--sync`/`--sync-full` combined with `--no-clobber` or `--backup` (since `delete_stale` would immediately remove numbered backup files).
-   - Requires `--hardlinks`, `--xattrs`, `--dry-run`, `--checksum` to be paired with `--sync` or `--sync-full`, and requires `--checksum-workers` to be paired with `--checksum`.
+   - Requires `--hardlinks`, `--no-hardlinks`, `--xattrs`, `--dry-run`, `--checksum` to be paired with `--sync` or `--sync-full`, and requires `--checksum-workers` to be paired with `--checksum`.
    - Requires exactly one source directory (uses `metadata()` if `--dereference`, `symlink_metadata()` otherwise).
    - Rejects non-directory destinations (including broken symlinks) and overlapping/nested paths in **both** directions (`canon_src == canon_dest`, `canon_dest.starts_with(&canon_src)`, `canon_src.starts_with(&canon_dest)`) plus `(dev, ino)` ancestor checks (`ancestor_dev_inos`) to catch bind mounts and aliased paths.
 
@@ -38,7 +40,7 @@
      - `needs_content_copy()` compares size and (unless `--no-timestamps` or `--checksum` is set) `mtime` using `TimestampGranularity::coarsest(fs_timestamp_granularity(source), fs_timestamp_granularity(dest))` (nanosecond on ext4/btrfs/xfs/tmpfs, 1-second on exFAT/ISO9660/SquashFS/HFS+/ReiserFS, 2-second on FAT/vfat).
      - In `--checksum` mode (matching `rsync -c`), all same-size files are deferred to `parallel_checksum()` regardless of `mtime`; matching hashes update `mtime` and other metadata in-place without re-copying data, while mismatched hashes queue `Operation::Copy` (or emit `"would copy (checksum differs)"` in `--dry-run`).
      - If content changed or target is missing/wrong type: conflicting dirs/non-files are removed, and `CopyHandle::new()` unlinks existing target files before `File::create()` (preventing `EACCES` on `0444`, stale xattrs/ACLs, and corruption of unrelated hard links). `CopyHandle::finalise()` applies metadata in strict POSIX order (`ownership` -> `permissions` or `copy_xattr` when `--no-perms --xattrs` -> `timestamps` -> `fsync`) and propagates errors in both `parfile` and `parblock` (via `BlockCopyHandle`).
-   - Hard links (`--hardlinks`): first occurrence is queued/checksummed in parallel like any regular file (avoiding synchronous bottlenecks on files with external hard links); subsequent occurrences sharing `(dev, ino)` are recorded in `SyncPlan::hardlinks` and applied post-copy in step 3 (or reported as `"would hard link"` in `--dry-run` after `parallel_checksum` completes).
+   - Hard links (enabled by default in `--sync`/`--sync-full`; disabled with `--no-hardlinks`): first occurrence is queued/checksummed in parallel like any regular file (avoiding synchronous bottlenecks on files with external hard links); subsequent occurrences sharing `(dev, ino)` are recorded in `SyncPlan::hardlinks` and applied post-copy in step 3 (or reported as `"would hard link"` in `--dry-run` after `parallel_checksum` completes).
    - Symlinks: recreated if target changed (or wrong type), and `lchown` + `copy_timestamps_path` applied when unchanged or newly created.
    - Special files (`--special`): skipped (and not recorded in `source_relpaths`) unless `--special` is set. When `--special` is set, matching special files (type + `rdev`) get in-place metadata sync; otherwise `copy_special_file()` creates the node (only removing a conflicting directory when `config.sync` is true, skipping metadata gracefully on non-Linux fallback when `to` is not created, and respecting `--no-perms`).
 
@@ -56,7 +58,7 @@
 
 ## Security Safeguards & Source Directory Protection
 
-- **SUID/SGID Ownership Protection**: `mask_special_mode_bits()` and `effective_permissions()` in `libfs/src/common.rs` clear `S_ISUID` (`0o4000`) when effective destination `uid != src_uid` and `S_ISGID` (`0o2000`) when `gid != src_gid` (applied in `copy_permissions`, `copy_special_file`, `sync_entry_metadata`, and `sync_dir_metadata`). This prevents creating SUID/SGID root-owned binaries when copying untrusted directories as `root` without `--ownership` or when `chown`/`lchown` fails.
+- **SUID/SGID Ownership Protection**: `mask_special_mode_bits()` and `effective_permissions()` in `libfs/src/common.rs` clear `S_ISUID` (`0o4000`) when effective destination `uid != src_uid` and `S_ISGID` (`0o2000`) when `gid != src_gid` (applied in `copy_permissions`, `copy_special_file`, `sync_entry_metadata`, and `sync_dir_metadata`). This prevents creating SUID/SGID root-owned binaries when copying untrusted directories as `root` with `--no-ownership` (or non-sync copies without `--ownership`) or when `chown`/`lchown` fails.
 - **Source Directory Protection (Analysis of `rsync` vs `xcp`)**:
   - Upstream `rsync` (inspected in `/home/gelma/dev/prg/rsync`) protects source/destination integrity via:
     1. **Device + Inode identity checks (`st_dev`, `st_ino`)**: `sender.c` (`local_server` `--remove-source-files`) refuses to delete a source file whose `(st_dev, st_ino)` matches the destination; `generator.c` verifies `(st_dev, st_ino)` for `--link-dest`; `delete.c` re-verifies `(st_dev, st_ino)` before restoring permissions to prevent TOCTOU swaps.

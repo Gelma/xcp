@@ -61,11 +61,12 @@ Drivers send `StatusUpdate` messages through the `StatusUpdater` trait; `Channel
 
 ## `--sync` mode
 
-`xcp --sync src/ dst/` makes `dst/` identical to `src/` without rsync-style block deltas:
+`xcp --sync src/ dst/` makes `dst/` identical to `src/` without rsync-style block deltas (preserving ownership and hard links by default):
 
 - **skip** files where mtime (nanosecond precision) + size + metadata all match
-- **update metadata in-place** when size and mtime match but permissions, atime, ownership (`--ownership`), or xattrs/ACLs (`--xattrs`) differ — without re-copying file data
+- **update metadata in-place** when size and mtime match but permissions, atime, ownership (enabled by default unless `--no-ownership`), or xattrs/ACLs (`--xattrs`) differ — without re-copying file data
 - **copy** files that are new or whose size/mtime changed; existing targets are unlinked before `File::create` so read-only files (`0444`), stale xattrs/ACLs, and unrelated hard links in `dst` are handled cleanly
+- **preserve hard links** by default (unless `--no-hardlinks` is set), linking shared source inodes after copy workers complete
 - **recreate** symlinks whose target changed, and sync symlink ownership/timestamps
 - **replace** entries whose type conflicts (source dir / dest file, FIFO, symlink, etc.)
 - **delete** destination entries absent from the source after copy workers finish: subtree roots are identified and removed in parallel across `num_cpus` worker threads via `delete_stale()` / `parallel_delete()`, restoring owner write bits on read-only directories if needed
@@ -77,10 +78,12 @@ Implemented in `libxcp/src/operations.rs` as `sync_walker()`, `delete_stale()`, 
 
 | Flag | Config field | Effect |
 |---|---|---|
-| `--hardlinks` | `preserve_hardlinks` | Detect shared inodes in source; recreate hard-link groups in dest. First occurrence is copied (and checksummed if `--checksum` is set) in parallel by normal workers (`parfile`/`parblock`); subsequent links are applied in a post-copy `apply_hardlinks()` pass. Type conflicts at dest (symlink/dir where a link is expected) are removed first. |
+| `--no-ownership` | `ownership = false` | Disable default ownership (UID/GID) preservation in `--sync` / `--sync-full`. Incompatible with `--ownership`. |
+| `--hardlinks` | `preserve_hardlinks` | Enabled by default in `--sync` / `--sync-full` (retained for backwards compatibility). Detect shared inodes in source and recreate hard-link groups in dest via post-copy `apply_hardlinks()`. |
+| `--no-hardlinks` | `preserve_hardlinks = false` | Disable hard-link preservation in `--sync` / `--sync-full`, copying hard-linked source files as independent destination inodes. Incompatible with `--hardlinks`. |
 | `--special` | `copy_special` | Sync special files (char/block devices, sockets, FIFOs) with `rdev`, permissions, ownership, xattrs, and timestamps. Without this flag, special files are skipped in `--sync`. Also enables block-device copying in normal mode. |
 | `--xattrs` | `copy_xattrs` | Update extended attributes (incl. POSIX ACLs on Linux) for files and directories that are otherwise unchanged. `sync_xattrs()` in `libfs` handles path-based xattr diff/apply. |
-| `--sync-full` | (aggregate) | Implies `--sync --hardlinks --special --xattrs --ownership`. Handled in `Config::from(&Opts)`. |
+| `--sync-full` | (aggregate) | Implies `--sync --special --xattrs` (with `--ownership` and `--hardlinks` already enabled by default in `--sync`, unless `--no-ownership` / `--no-hardlinks` is passed). Handled in `Config::from(&Opts)`. |
 | `--dry-run` | `dry_run` | Print every planned action (`would copy`, `would copy (checksum differs)`, `would update metadata`, `would delete`, `would create dir`, etc.) without modifying any files or directories. Actions are emitted as `StatusUpdate::Notice(String)` so the library stays I/O-free; the binary prints them and disables the progress bar. Requires `--sync` or `--sync-full`. |
 | `--checksum` | `checksum` | Verify files whose size and mtime match using parallel BLAKE3 hashing; re-copy any file whose hash differs instead of skipping. Requires `--sync` or `--sync-full`. |
 | `--checksum-workers` | `checksum_workers` | Number of parallel worker threads for BLAKE3 hashing when `--checksum` is set (`0` = logical CPU count, capped to candidate count). Requires `--checksum`. |

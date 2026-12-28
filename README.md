@@ -3,7 +3,7 @@
 * Patched [XCP](https://github.com/tarka/xcp) to add `mirrordir-style` dir clone
 * Made by IA. Used daily by me. So, well tested!
 * Add parallel deletion of files
-* Add `--sync` / `--sync-full` flags (`--sync-full` mimics `rsync -avPHhAX --del source/ destination/`)
+* Add `--sync` / `--sync-full` flags (`--sync` preserves ownership and hard links by default; `--sync-full` also enables `--special` and `--xattrs`, mimicking `rsync -avPHhAX --del source/ destination/`)
 * Add `--checksum` / `--checksum-workers` flags for parallel BLAKE3 content verification in `--sync` mode
 
 # xcp: An extended cp
