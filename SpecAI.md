@@ -6,6 +6,7 @@
 
 ## Workspace Layout
 
+- `Makefile`: release/debug build (`make`, `make build`, `make debug`), test (`make test`), and system installation (`make install` -> `/usr/local/bin/xcp` via `sudo`, `make uninstall`, `make clean`).
 - `src/` (`xcp` binary):
   - `main.rs`: CLI argument validation (`opts_check`, `resolve_path`, symlink/nested path checks), driver execution, progress/notice event loop.
   - `options.rs`: `clap` `Opts` parser and `From<&Opts> for Config`.
