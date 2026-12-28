@@ -189,7 +189,12 @@ pub fn copy_timestamps_path(src_meta: &Metadata, dst: &Path) -> Result<()> {
 
 pub fn copy_owner(infd: &File, outfd: &File) -> Result<()> {
     let inmeta = infd.metadata()?;
-    fchown(outfd, Some(inmeta.uid()), Some(inmeta.gid()))?;
+    let outmeta = outfd.metadata()?;
+    if inmeta.uid() != outmeta.uid() || inmeta.gid() != outmeta.gid() {
+        let uid = (inmeta.uid() != outmeta.uid()).then_some(inmeta.uid());
+        let gid = (inmeta.gid() != outmeta.gid()).then_some(inmeta.gid());
+        fchown(outfd, uid, gid)?;
+    }
 
     Ok(())
 }

@@ -148,8 +148,10 @@ impl CopyHandle {
     fn finalise_copy(&self) -> Result<()> {
         // Apply ownership before permissions: on POSIX/Linux, fchown() clears
         // SUID/SGID bits and security.capability xattrs.
-        if self.config.ownership && copy_owner(&self.infd, &self.outfd).is_err() {
-            warn!("Failed to copy file ownership: {:?}", self.infd);
+        if self.config.ownership
+            && let Err(e) = copy_owner(&self.infd, &self.outfd)
+        {
+            warn!("Failed to copy file ownership for {:?}: {e}", self.infd);
         }
         if !self.config.no_perms {
             copy_permissions(&self.infd, &self.outfd)?;
@@ -394,9 +396,14 @@ pub fn copy_special_file(from: &Path, to: &Path, config: &Config) -> Result<()> 
     }
     if let Ok(src_meta) = from.symlink_metadata() {
         if config.ownership
-            && let Err(e) = lchown(to, Some(src_meta.uid()), Some(src_meta.gid()))
+            && let Ok(dst_meta) = to.symlink_metadata()
+            && (src_meta.uid() != dst_meta.uid() || src_meta.gid() != dst_meta.gid())
         {
-            warn!("Failed to copy ownership for special file {to:?}: {e}");
+            let uid = (src_meta.uid() != dst_meta.uid()).then_some(src_meta.uid());
+            let gid = (src_meta.gid() != dst_meta.gid()).then_some(src_meta.gid());
+            if let Err(e) = lchown(to, uid, gid) {
+                warn!("Failed to copy ownership for special file {to:?}: {e}");
+            }
         }
         if config.copy_xattrs
             && let Err(e) = sync_xattrs(from, to)
@@ -642,10 +649,12 @@ fn sync_entry_metadata(
         return Ok(());
     }
 
-    if need_owner
-        && let Err(e) = lchown(target, Some(src_meta.uid()), Some(src_meta.gid()))
-    {
-        warn!("Failed to sync ownership for {target:?}: {e}");
+    if need_owner {
+        let uid = (src_meta.uid() != dst_meta.uid()).then_some(src_meta.uid());
+        let gid = (src_meta.gid() != dst_meta.gid()).then_some(src_meta.gid());
+        if let Err(e) = lchown(target, uid, gid) {
+            warn!("Failed to sync ownership for {target:?}: {e}");
+        }
     }
     if need_xattrs
         && let Err(e) = sync_xattrs(from, target)
@@ -889,9 +898,14 @@ pub fn sync_walker(
                         debug!("Sync: symlink {link_target:?} -> {target:?}");
                         symlink(&link_target, &target)?;
                         if config.ownership
-                            && let Err(e) = lchown(&target, Some(meta.uid()), Some(meta.gid()))
+                            && let Ok(dst_meta) = target.symlink_metadata()
+                            && (meta.uid() != dst_meta.uid() || meta.gid() != dst_meta.gid())
                         {
-                            warn!("Failed to copy symlink ownership {target:?}: {e}");
+                            let uid = (meta.uid() != dst_meta.uid()).then_some(meta.uid());
+                            let gid = (meta.gid() != dst_meta.gid()).then_some(meta.gid());
+                            if let Err(e) = lchown(&target, uid, gid) {
+                                warn!("Failed to copy symlink ownership {target:?}: {e}");
+                            }
                         }
                         if !config.no_timestamps
                             && let Err(e) = copy_timestamps_path(&meta, &target)
@@ -1208,10 +1222,12 @@ pub fn sync_dir_metadata(
                     dst_meta.atime_nsec(),
                 ));
 
-        if need_owner
-            && let Err(e) = lchown(&target, Some(meta.uid()), Some(meta.gid()))
-        {
-            warn!("Failed to sync ownership for directory {target:?}: {e}");
+        if need_owner {
+            let uid = (meta.uid() != dst_meta.uid()).then_some(meta.uid());
+            let gid = (meta.gid() != dst_meta.gid()).then_some(meta.gid());
+            if let Err(e) = lchown(&target, uid, gid) {
+                warn!("Failed to sync ownership for directory {target:?}: {e}");
+            }
         }
         if need_xattrs
             && let Err(e) = sync_xattrs(&from, &target)
