@@ -2654,17 +2654,22 @@ fn sync_strips_suid_without_ownership_and_preserves_with_ownership() {
     chown(&src_file, Some(1), Some(1)).unwrap();
     set_permissions(&src_file, Permissions::from_mode(0o4755)).unwrap();
 
-    // Sync without --ownership: dst file is owned by root (0:0), so SUID must be stripped.
-    let out = run(&["--sync", src.to_str().unwrap(), dst_no_own.to_str().unwrap()]).unwrap();
+    // Sync with --no-ownership: dst file is owned by root (0:0), so SUID must be stripped.
+    let out = run(&[
+        "--sync", "--no-ownership",
+        src.to_str().unwrap(),
+        dst_no_own.to_str().unwrap(),
+    ]).unwrap();
     assert!(out.status.success());
     let m_no_own = dst_no_own.join("suid.bin").metadata().unwrap();
     assert_eq!(m_no_own.uid(), 0);
     assert_eq!(m_no_own.gid(), 0);
     assert_eq!(m_no_own.permissions().mode() & 0o7777, 0o0755);
 
-    // Sync with --ownership: dst file keeps uid/gid 1:1, so SUID is preserved.
+    // Plain --sync enables ownership by default: dst file keeps uid/gid 1:1, so SUID is preserved.
+    chown(&src, Some(1), Some(1)).unwrap();
     let out = run(&[
-        "--sync", "--ownership",
+        "--sync",
         src.to_str().unwrap(),
         dst_own.to_str().unwrap(),
     ]).unwrap();
@@ -2673,6 +2678,33 @@ fn sync_strips_suid_without_ownership_and_preserves_with_ownership() {
     assert_eq!(m_own.uid(), 1);
     assert_eq!(m_own.gid(), 1);
     assert_eq!(m_own.permissions().mode() & 0o7777, 0o4755);
+
+    // Incremental --sync as root on an already-synced directory: modified and
+    // newly created files must also preserve uid/gid 1:1 rather than becoming 0:0.
+    write(&src_file, "updated binary payload").unwrap();
+    chown(&src_file, Some(1), Some(1)).unwrap();
+    set_permissions(&src_file, Permissions::from_mode(0o4755)).unwrap();
+    let new_file = src.join("added.txt");
+    create_file(&new_file, "added").unwrap();
+    chown(&new_file, Some(1), Some(1)).unwrap();
+    chown(&src, Some(1), Some(1)).unwrap();
+
+    let out = run(&[
+        "--sync",
+        src.to_str().unwrap(),
+        dst_own.to_str().unwrap(),
+    ]).unwrap();
+    assert!(out.status.success());
+    let m_updated = dst_own.join("suid.bin").metadata().unwrap();
+    assert_eq!(m_updated.uid(), 1);
+    assert_eq!(m_updated.gid(), 1);
+    assert_eq!(m_updated.permissions().mode() & 0o7777, 0o4755);
+    let m_added = dst_own.join("added.txt").metadata().unwrap();
+    assert_eq!(m_added.uid(), 1);
+    assert_eq!(m_added.gid(), 1);
+    let m_dir = dst_own.metadata().unwrap();
+    assert_eq!(m_dir.uid(), 1);
+    assert_eq!(m_dir.gid(), 1);
 }
 
 // ===== --checksum tests =====
@@ -3146,4 +3178,108 @@ fn sync_checksum_skips_recopy_when_mtime_differs_but_content_matches() {
         dst_mtime_after, src_mtime,
         "--checksum must update mtime in-place when content matches"
     );
+}
+
+/// Plain --sync must preserve hard links by default (without passing --hardlinks).
+#[cfg_attr(feature = "parblock", test_case("parblock"; "Test with parallel block driver"))]
+#[test_case("parfile"; "Test with parallel file driver")]
+fn sync_enables_hardlinks_by_default(drv: &str) {
+    let dir = tempdir_rel().unwrap();
+    let src = dir.path().join("src");
+    let dst = dir.path().join("dst");
+    create_dir_all(&src).unwrap();
+
+    create_file(&src.join("file1.txt"), "shared content").unwrap();
+    fs::hard_link(src.join("file1.txt"), src.join("file2.txt")).unwrap();
+
+    let out = run(&[
+        "--driver", drv, "--sync",
+        src.to_str().unwrap(),
+        dst.to_str().unwrap(),
+    ]).unwrap();
+    assert!(out.status.success());
+
+    let m1 = dst.join("file1.txt").symlink_metadata().unwrap();
+    let m2 = dst.join("file2.txt").symlink_metadata().unwrap();
+    assert_eq!(m1.ino(), m2.ino(), "plain --sync must preserve hard links by default");
+    assert_eq!(m1.dev(), m2.dev());
+}
+
+/// --sync --no-hardlinks must copy hard-linked source files as separate inodes.
+#[test]
+fn sync_no_hardlinks_copies_independently() {
+    let dir = tempdir_rel().unwrap();
+    let src = dir.path().join("src");
+    let dst = dir.path().join("dst");
+    create_dir_all(&src).unwrap();
+
+    create_file(&src.join("file1.txt"), "shared content").unwrap();
+    fs::hard_link(src.join("file1.txt"), src.join("file2.txt")).unwrap();
+
+    let out = run(&[
+        "--sync", "--no-hardlinks",
+        src.to_str().unwrap(),
+        dst.to_str().unwrap(),
+    ]).unwrap();
+    assert!(out.status.success());
+
+    let m1 = dst.join("file1.txt").symlink_metadata().unwrap();
+    let m2 = dst.join("file2.txt").symlink_metadata().unwrap();
+    assert_ne!(m1.ino(), m2.ino(), "--no-hardlinks must create independent destination inodes");
+    assert!(file_contains(&dst.join("file1.txt"), "shared content").unwrap());
+    assert!(file_contains(&dst.join("file2.txt"), "shared content").unwrap());
+}
+
+/// Plain --sync enables ownership by default, preserving SGID without explicit --ownership.
+#[test]
+#[cfg_attr(feature = "test_no_perms", ignore = "No FS support")]
+fn sync_preserves_sgid_by_default() {
+    let dir = tempdir_rel().unwrap();
+    let src = dir.path().join("src");
+    let dst = dir.path().join("dst");
+    create_dir_all(&src).unwrap();
+    create_file(&src.join("sgid.bin"), "binary").unwrap();
+    set_permissions(src.join("sgid.bin"), Permissions::from_mode(0o2755)).unwrap();
+
+    if src.join("sgid.bin").metadata().unwrap().permissions().mode() & 0o2000 == 0 {
+        return;
+    }
+
+    let out = run(&["--sync", src.to_str().unwrap(), dst.to_str().unwrap()]).unwrap();
+    assert!(out.status.success());
+    let mode = dst.join("sgid.bin").metadata().unwrap().permissions().mode() & 0o7777;
+    assert_eq!(mode, 0o2755, "SGID bit must be preserved by plain --sync");
+}
+
+/// Conflicting ownership/hardlink flags and orphan --no-hardlinks must fail validation.
+#[test]
+fn sync_rejects_conflicting_ownership_and_hardlink_flags() {
+    let dir = tempdir_rel().unwrap();
+    let src = dir.path().join("src");
+    let dst = dir.path().join("dst");
+    create_dir_all(&src).unwrap();
+
+    let out = run(&[
+        "--sync", "--ownership", "--no-ownership",
+        src.to_str().unwrap(),
+        dst.to_str().unwrap(),
+    ]).unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--ownership and --no-ownership"));
+
+    let out = run(&[
+        "--sync", "--hardlinks", "--no-hardlinks",
+        src.to_str().unwrap(),
+        dst.to_str().unwrap(),
+    ]).unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--hardlinks and --no-hardlinks"));
+
+    let out = run(&[
+        "-r", "--no-hardlinks",
+        src.to_str().unwrap(),
+        dst.to_str().unwrap(),
+    ]).unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--no-hardlinks requires --sync"));
 }
