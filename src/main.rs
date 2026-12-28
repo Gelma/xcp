@@ -90,6 +90,12 @@ fn opts_check(opts: &Opts) -> Result<()> {
     if opts.no_clobber && opts.force {
         return Err(XcpError::InvalidArguments("--force and --noclobber cannot be set at the same time.".to_string()).into());
     }
+    if opts.ownership && opts.no_ownership {
+        return Err(XcpError::InvalidArguments("--ownership and --no-ownership cannot be set at the same time.".to_string()).into());
+    }
+    if opts.hardlinks && opts.no_hardlinks {
+        return Err(XcpError::InvalidArguments("--hardlinks and --no-hardlinks cannot be set at the same time.".to_string()).into());
+    }
     let effective_sync = opts.sync || opts.sync_full;
     if effective_sync && opts.no_clobber {
         return Err(XcpError::InvalidArguments("--sync and --no-clobber cannot be set at the same time.".to_string()).into());
@@ -99,6 +105,9 @@ fn opts_check(opts: &Opts) -> Result<()> {
     }
     if opts.hardlinks && !effective_sync {
         return Err(XcpError::InvalidArguments("--hardlinks requires --sync or --sync-full".to_string()).into());
+    }
+    if opts.no_hardlinks && !effective_sync {
+        return Err(XcpError::InvalidArguments("--no-hardlinks requires --sync or --sync-full".to_string()).into());
     }
     if opts.xattrs && !effective_sync {
         return Err(XcpError::InvalidArguments("--xattrs requires --sync or --sync-full".to_string()).into());

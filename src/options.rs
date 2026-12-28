@@ -102,12 +102,20 @@ pub struct Opts {
 
     /// Copy ownership.
     ///
-    /// Whether to copy ownship (user/group).  This option requires
-    /// root permissions or appropriate capabilities; if the attempt
-    /// to copy ownership fails a warning is issued but the operation
-    /// continues.
+    /// Whether to copy ownership (user/group). Enabled by default in
+    /// --sync and --sync-full modes (use --no-ownership to disable).
+    /// Changing ownership to another user/group requires root permissions
+    /// or appropriate capabilities; if the attempt fails a warning is
+    /// issued and the operation continues.
     #[arg(short, long)]
     pub ownership: bool,
+
+    /// Do not copy file ownership (user/group).
+    ///
+    /// Disables the default ownership preservation in --sync and
+    /// --sync-full modes.
+    #[arg(long)]
+    pub no_ownership: bool,
 
     /// Driver to use, defaults to 'file-parallel'.
     ///
@@ -160,19 +168,30 @@ pub struct Opts {
     /// Sync destination to source.
     ///
     /// Make the destination directory identical to the source directory:
-    /// copy new or changed files, update metadata where needed, and delete
-    /// any destination entries that no longer exist in the source.
-    /// Comparison uses mtime + size (and permissions unless --no-perms is
-    /// set). Requires exactly one source directory.
+    /// copy new or changed files, update metadata where needed, preserve
+    /// ownership and hard links by default (unless --no-ownership or
+    /// --no-hardlinks is set), and delete any destination entries that no
+    /// longer exist in the source. Comparison uses mtime + size (and
+    /// permissions unless --no-perms is set). Requires exactly one source
+    /// directory.
     #[arg(long)]
     pub sync: bool,
 
-    /// Preserve hard links in sync mode.
+    /// Preserve hard links in sync mode (enabled by default with --sync).
     ///
     /// Detect files that share the same inode in the source and recreate
-    /// the same link structure in the destination. Requires --sync.
+    /// the same link structure in the destination. Enabled by default in
+    /// --sync and --sync-full modes; retained for explicitness and
+    /// backwards compatibility. Requires --sync or --sync-full.
     #[arg(long)]
     pub hardlinks: bool,
+
+    /// Do not preserve hard links in sync mode.
+    ///
+    /// Copy hard-linked source files as independent destination files
+    /// instead of recreating shared inodes. Requires --sync or --sync-full.
+    #[arg(long)]
+    pub no_hardlinks: bool,
 
     /// Copy special files in sync mode.
     ///
@@ -193,8 +212,9 @@ pub struct Opts {
 
     /// Full sync: enable all sync-related flags at once.
     ///
-    /// Equivalent to --sync --hardlinks --special --xattrs --ownership.
-    /// Implies --sync; --sync need not be specified separately.
+    /// Equivalent to --sync --special --xattrs (with --ownership and
+    /// --hardlinks already enabled by default in --sync). Implies --sync;
+    /// --sync need not be specified separately.
     #[arg(long)]
     pub sync_full: bool,
 
@@ -245,6 +265,7 @@ impl Opts {
 impl From<&Opts> for Config {
     fn from(opts: &Opts) -> Self {
         let sync_full = opts.sync_full;
+        let sync = opts.sync || sync_full;
         Config {
             workers: if opts.workers == 0 {
                 num_cpus::get()
@@ -260,19 +281,60 @@ impl From<&Opts> for Config {
             no_clobber: opts.no_clobber,
             no_perms: opts.no_perms,
             no_timestamps: opts.no_timestamps,
-            ownership: opts.ownership || sync_full,
+            ownership: !opts.no_ownership && (opts.ownership || sync),
             dereference: opts.dereference,
             no_target_directory: opts.no_target_directory,
             fsync: opts.fsync,
             reflink: opts.reflink,
             backup: opts.backup,
-            sync: opts.sync || sync_full,
-            preserve_hardlinks: opts.hardlinks || sync_full,
+            sync,
+            preserve_hardlinks: !opts.no_hardlinks && (opts.hardlinks || sync),
             copy_special: opts.special || sync_full,
             copy_xattrs: opts.xattrs || sync_full,
             dry_run: opts.dry_run,
             checksum: opts.checksum,
             checksum_workers: opts.checksum_workers,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sync_enables_ownership_and_hardlinks_by_default() {
+        let opts = Opts::parse_from(["xcp", "--sync", "src", "dst"]);
+        let cfg = Config::from(&opts);
+        assert!(cfg.sync);
+        assert!(cfg.ownership);
+        assert!(cfg.preserve_hardlinks);
+        assert!(!cfg.copy_special);
+        assert!(!cfg.copy_xattrs);
+    }
+
+    #[test]
+    fn sync_respects_no_ownership_and_no_hardlinks() {
+        let opts = Opts::parse_from([
+            "xcp",
+            "--sync",
+            "--no-ownership",
+            "--no-hardlinks",
+            "src",
+            "dst",
+        ]);
+        let cfg = Config::from(&opts);
+        assert!(cfg.sync);
+        assert!(!cfg.ownership);
+        assert!(!cfg.preserve_hardlinks);
+    }
+
+    #[test]
+    fn non_sync_keeps_ownership_and_hardlinks_disabled_by_default() {
+        let opts = Opts::parse_from(["xcp", "-r", "src", "dst"]);
+        let cfg = Config::from(&opts);
+        assert!(!cfg.sync);
+        assert!(!cfg.ownership);
+        assert!(!cfg.preserve_hardlinks);
     }
 }

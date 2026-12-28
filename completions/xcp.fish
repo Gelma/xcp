@@ -25,7 +25,7 @@ complete -c xcp -s r -l recursive -d 'Copy directories recursively'
 complete -c xcp -s v -l verbose -d 'Increase verbosity (can be repeated)'
 complete -c xcp -s w -l workers -d 'Workers for recursive copies (0=auto)' -x -a '(seq 0 (getconf _NPROCESSORS_ONLN))'
 complete -c xcp -s L -l dereference -d 'Dereference symlinks in source'
-complete -c xcp -s o -l ownership -d 'Copy ownship (user/group)'
+complete -c xcp -s o -l ownership -d 'Copy ownership (user/group; on by default with --sync)'
 
 # long
 complete -c xcp -l fsync -d 'Sync each file to disk after it is written'
@@ -33,14 +33,16 @@ complete -c xcp -l target-directory -d 'Copy into a subdirectory of the target'
 complete -c xcp -l gitignore -d 'Use .gitignore if present'
 complete -c xcp -l no-perms -d 'Do not copy file permissions'
 complete -c xcp -l no-timestamps -d 'Do not copy file timestamps'
+complete -c xcp -l no-ownership -d 'Do not copy file ownership in sync mode'
 complete -c xcp -l no-progress -d 'Disable progress bar'
 complete -c xcp -l block-size -d 'Block size for file operations' -x -a '(seq 1 16){B,K,M,G}'
 complete -c xcp -l driver -d 'Parallelise at the file or at the block level' -x -a "$drivers"
 complete -c xcp -l reflink -d 'Whether and how to use reflinks' -x -a "$reflinks"
 complete -c xcp -l backup -d 'Whether to create backups of overwritten files' -x -a "$backup"
-complete -c xcp -l sync -d 'Sync destination directory to match source'
-complete -c xcp -l sync-full -d 'Full sync (--sync --hardlinks --special --xattrs --ownership)'
-complete -c xcp -l hardlinks -d 'Preserve hard links in sync mode'
+complete -c xcp -l sync -d 'Sync destination directory to match source (includes ownership and hard links)'
+complete -c xcp -l sync-full -d 'Full sync (--sync --special --xattrs)'
+complete -c xcp -l hardlinks -d 'Preserve hard links in sync mode (on by default with --sync)'
+complete -c xcp -l no-hardlinks -d 'Do not preserve hard links in sync mode'
 complete -c xcp -l special -d 'Copy special files (devices, sockets, FIFOs)'
 complete -c xcp -l xattrs -d 'Synchronise extended attributes and ACLs in sync mode'
 complete -c xcp -l dry-run -d 'Show planned sync actions without modifying files'

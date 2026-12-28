@@ -16,7 +16,7 @@ _xcp() {
     {-r,--recursive}'[Copy directories recursively]'
     {-w,--workers}'[Workers for recursive copies (0=auto)]:workers:_values workers {0..$(getconf _NPROCESSORS_ONLN)}'
     {-L,--dereference}'[Dereference symlinks in source]'
-    {-o,--ownership}'[Copy ownship (user/group)]'
+    {-o,--ownership}'[Copy ownership (user/group; on by default with --sync)]'
   )
 
   # long
@@ -40,11 +40,13 @@ _xcp() {
     --gitignore'[Use .gitignore if present]'
     --no-perms'[Do not copy file permissions]'
     --no-timestamps'[Do not copy file timestamps]'
+    --no-ownership'[Do not copy file ownership in sync mode]'
     --no-progress'[Disable progress bar]'
     --target-directory'[Copy into a subdirectory of the target]: :_files -/'
-    --sync'[Sync destination directory to match source]'
-    --sync-full'[Full sync (--sync --hardlinks --special --xattrs --ownership)]'
-    --hardlinks'[Preserve hard links in sync mode]'
+    --sync'[Sync destination directory to match source (includes ownership and hard links)]'
+    --sync-full'[Full sync (--sync --special --xattrs)]'
+    --hardlinks'[Preserve hard links in sync mode (on by default with --sync)]'
+    --no-hardlinks'[Do not preserve hard links in sync mode]'
     --special'[Copy special files (devices, sockets, FIFOs)]'
     --xattrs'[Synchronise extended attributes and ACLs in sync mode]'
     --dry-run'[Show planned sync actions without modifying files]'
